@@ -1,40 +1,15 @@
+import { isDecisionModel } from './decisions.mjs';
 import { getModelCapabilities, getReasoningVariants } from './model-capabilities.mjs';
+import { modelCost, videoTag } from './pricing.mjs';
 import { getModelApi } from './request-routing.mjs';
 import { isModelId, isRecord } from './validation.mjs';
 
 const INPUT_MODALITIES = ['text', 'image', 'audio', 'video', 'file'];
 
-function getUniformTokenPrice(rows) {
-  if (!Array.isArray(rows) || rows.length === 0) return undefined;
-  const valid = rows.every((row) =>
-    isRecord(row) && row.currency === 'USD'
-    && row.unit === 'perMTokens' && Number.isFinite(row.value) && row.value >= 0
-    && (row.conditions === undefined
-      || (isRecord(row.conditions) && Object.keys(row.conditions).length === 0))
-  );
-  if (!valid || !rows.every((row) => row.value === rows[0].value)) return undefined;
-  return rows[0].value;
-}
-
-function mapModelCost(pricing) {
-  if (!isRecord(pricing)) return undefined;
-  const input = getUniformTokenPrice(pricing.prompt);
-  const output = getUniformTokenPrice(pricing.completion);
-  if (input === undefined || output === undefined) return undefined;
-  const cache = {};
-  const read = getUniformTokenPrice(pricing.input_cache_read);
-  const writePrices = [
-    pricing.input_cache_write,
-    pricing.input_cache_write_5_min,
-    pricing.input_cache_write_1_h,
-  ].filter((rows) => rows !== undefined);
-  const write = writePrices.every((rows) => Array.isArray(rows) && rows.length > 0)
-    ? getUniformTokenPrice(writePrices.flat())
-    : undefined;
-  if (read !== undefined) cache.read = read;
-  if (write !== undefined) cache.write = write;
-  return { input, output, cache };
-}
+// pricedModalities are the kinds of output a model is priced for through
+// magpie's per-token cost; a video is priced by the second, which has no
+// place in it, and says so in its tag.
+const OUTPUT_MODALITIES = ['text', 'image', 'video'];
 
 function positiveInteger(value, fallback) {
   return Number.isSafeInteger(value) && value > 0 ? value : fallback;
@@ -45,6 +20,7 @@ function mapModel(model, api, planKind, capabilities) {
   const reasoning = model.capabilities?.reasoning === true;
   const imageOutput = model.output_modalities.includes('image');
   const videoOutput = model.output_modalities.includes('video');
+  const decision = isDecisionModel(model);
   const modalities = Array.isArray(model.input_modalities) ? model.input_modalities : ['text'];
   const input = Object.fromEntries(
     INPUT_MODALITIES.map((name) => [name, modalities.includes(name)]),
@@ -59,22 +35,34 @@ function mapModel(model, api, planKind, capabilities) {
     api,
     capabilities: {
       reasoning,
-      toolcall: imageOutput || videoOutput
+      toolcall: imageOutput || videoOutput || decision
         ? false
         : (model.capabilities?.tool_call ?? known?.tool_call) !== false,
       attachment: Boolean(input.image || input.file),
       input,
-      output: {
-        text: model.output_modalities.includes('text'),
-        image: imageOutput,
-        video: videoOutput,
-      },
     },
     limit: { context, output },
     variants: reasoning ? getReasoningVariants(known) : {},
   };
-  if (planKind === 'payg') {
-    const cost = mapModelCost(model.pricings);
+  if (decision) {
+    // magpie asks a decision model on System One and keeps it out of every
+    // agent's chat list; what it gives is left unsaid, so magpie lists it
+    // whole rather than dropping it as a model that gives no chat
+    result.decides = true;
+  } else {
+    result.capabilities.output = {
+      text: model.output_modalities.includes('text'),
+      image: imageOutput,
+      video: videoOutput,
+    };
+  }
+  if (videoOutput) {
+    // a video is billed by the second, which magpie's per-token cost has no
+    // place for: it says what it costs in its tag and is left unpriced
+    const tag = videoTag(model.pricings, model.variable_pricings);
+    if (tag) result.tag = tag;
+  } else if (planKind === 'payg') {
+    const cost = modelCost(model.pricings, model.flat_prices);
     if (cost) result.cost = cost;
   }
   return result;
@@ -92,7 +80,7 @@ export function mapModelCatalog(data, planKind, allowlist, capabilities) {
     validModelCount++;
     if (
       !model.output_modalities.some((kind) =>
-        kind === 'text' || kind === 'image' || kind === 'video'
+        OUTPUT_MODALITIES.includes(kind) || kind === 'decisions'
       )
     ) continue;
     if (allowedModels && !allowedModels.has(model.id)) continue;

@@ -1,7 +1,12 @@
 import { getInferenceKey } from './authentication.mjs';
 import { getModelCatalog } from './catalog.mjs';
 import { imageGenerationResponse } from './images.mjs';
-import { answerVideo, routeRequest, validateInferenceUrl } from './request-routing.mjs';
+import {
+  answerSystemOne,
+  answerVideo,
+  routeRequest,
+  validateInferenceUrl,
+} from './request-routing.mjs';
 
 const STRIPPED_HEADERS = [
   'authorization',
@@ -12,9 +17,9 @@ const STRIPPED_HEADERS = [
   'content-length',
 ];
 
-// videoFetch sends a request to ZenMux with the plan's key, as the
+// keyedFetch sends a request to ZenMux with the plan's key, as the
 // inference loader does for a chat: no header but the key goes out.
-function videoFetch(key) {
+function keyedFetch(key) {
   return async (url, init) => {
     const headers = new Headers(init?.headers);
     for (const name of STRIPPED_HEADERS) headers.delete(name);
@@ -32,8 +37,13 @@ export async function createInferenceLoader(plan, getAuth) {
       let request = new Request(input instanceof Request ? input : url, init);
       request.signal.throwIfAborted();
       const key = getInferenceKey(await getAuth(), plan);
-      const video = await answerVideo(videoFetch(key), await getModelCatalog(), request, url);
-      if (video) return video;
+      const send = keyedFetch(key);
+      const catalog = await getModelCatalog();
+      // the APIs magpie asks this plugin on that it answers itself: its
+      // videos API, and System One for a decision model
+      const own = await answerVideo(send, catalog, request, url)
+        ?? await answerSystemOne(send, catalog, request, url);
+      if (own) return own;
       const route = await routeRequest(request, url);
       request = route.request;
       request.signal.throwIfAborted();

@@ -1,5 +1,6 @@
 import { findCatalogModel } from './catalog.mjs';
 import { API_BASE_URL, GEMINI_BASE_URL, PROTOCOL_APIS } from './constants.mjs';
+import { answerDecision, isDecisionModel } from './decisions.mjs';
 import { createImageGeneration, createImagePrediction } from './images.mjs';
 import { isVideoModel, pollVideo, startVideo, videoContent } from './videos.mjs';
 
@@ -9,6 +10,7 @@ const INFERENCE_PATHS = new Set([
   '/api/v1/responses',
   '/api/anthropic/v1/messages',
   '/api/v1/videos',
+  '/api/v1/systemone',
 ]);
 const GEMINI_PATH =
   /^\/api\/vertex-ai\/v1\/models\/([^/]+)\/([^/]+):(streamGenerateContent|generateContent)$/u;
@@ -17,6 +19,9 @@ const GEMINI_PATH =
 // GET /videos/{id}/content sends its bytes. The loader's base ends in /v1,
 // so the path arrives without it; one that carries it is the same request.
 const VIDEOS_PATH = /^(?:\/api\/v1)?\/videos(?:\/([^/]+)(\/content)?)?$/u;
+// SYSTEM_ONE_PATH is where magpie asks a decision model its questions: the
+// base it gave the provider, with /systemone after it.
+const SYSTEM_ONE_PATH = /^(?:\/api\/v1)?\/systemone$/u;
 
 export function getModelApi(model) {
   if (model.output_modalities.includes('image')) {
@@ -27,6 +32,11 @@ export function getModelApi(model) {
     // answers itself; one served on an API it doesn't speak (interactions)
     // is left out, as a model on no protocol is.
     return isVideoModel(model) ? { id: model.id, ...PROTOCOL_APIS.chat } : undefined;
+  }
+  if (isDecisionModel(model)) {
+    // a decision model is asked at magpie's System One API, which this
+    // plugin answers itself; one served on no decision API is left out.
+    return { id: model.id, ...PROTOCOL_APIS.chat };
   }
   const id = model.id.toLowerCase();
   const minimaxVersion = /^minimax\/minimax-m(\d+)(?:[.-]|$)/u.exec(id);
@@ -73,11 +83,39 @@ export function validateInferenceUrl(input) {
   if (
     url.origin !== API_ORIGIN || url.username || url.password
     || (!INFERENCE_PATHS.has(url.pathname) && !GEMINI_PATH.test(url.pathname)
-      && !VIDEOS_PATH.test(url.pathname))
+      && !VIDEOS_PATH.test(url.pathname) && !SYSTEM_ONE_PATH.test(url.pathname))
   ) {
     throw new Error('Refusing to send a ZenMux API key to an unexpected endpoint');
   }
   return url;
+}
+
+// answerSystemOne answers a question at magpie's System One API for the
+// model it names, at the decision API ZenMux serves that model on.
+// undefined for any other request.
+export async function answerSystemOne(fetchKey, catalog, request, url) {
+  if (!SYSTEM_ONE_PATH.test(url.pathname)) return undefined;
+  if (request.method !== 'POST') {
+    return jsonAnswer(405, { error: { message: 'method not allowed' } });
+  }
+  const body = await request.json();
+  const model = catalog.models.find((candidate) => candidate.id === body?.model);
+  if (!model || !isDecisionModel(model)) {
+    return jsonAnswer(400, {
+      error: { message: `${body?.model} is not a decision model ZenMux serves` },
+    });
+  }
+  try {
+    const answered = await answerDecision(fetchKey, model, body);
+    return new Response(answered.body, {
+      status: answered.status,
+      headers: { 'content-type': 'application/json' },
+    });
+  } catch (error) {
+    return jsonAnswer(statusOfError(error), {
+      error: { message: error?.message ?? String(error) },
+    });
+  }
 }
 
 // answerVideo answers a request at magpie's videos API: what ZenMux says

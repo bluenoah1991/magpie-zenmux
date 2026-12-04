@@ -24,6 +24,32 @@ export async function findCatalogModel(id) {
   return catalog.models.find((model) => model.id === id);
 }
 
+// variablePricings are the frontend's own price records for an endpoint:
+// its variable_pricings is a JSON string, or a list as it is.
+function variablePricings(endpoint) {
+  const raw = endpoint.variable_pricings;
+  if (Array.isArray(raw)) return raw;
+  if (typeof raw !== 'string' || raw === '') return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+// flatPrices are the prices the frontend gives as plain numbers, which
+// /models leaves out for the models only it lists (the decision models
+// served on System One) and for a video model priced by the second.
+function flatPrices(detail) {
+  return {
+    prompt: detail.pricing_prompt,
+    completion: detail.pricing_completion,
+    cache_read: detail.pricing_input_cache_read,
+    cache_write: detail.pricing_input_cache_write,
+  };
+}
+
 async function loadCatalog() {
   const [catalog, details, capabilities] = await Promise.all([
     fetchMetadata('models'),
@@ -37,6 +63,7 @@ async function loadCatalog() {
   for (const detail of details.data) {
     if (!isRecord(detail) || !isModelId(detail.slug)) continue;
     const model = models.get(detail.slug);
+    const endpoints = Array.isArray(detail.endpoints) ? detail.endpoints : [];
     models.set(detail.slug, {
       id: detail.slug,
       display_name: detail.name,
@@ -46,8 +73,12 @@ async function loadCatalog() {
       max_tokens: detail.max_completion_tokens,
       capabilities: { reasoning: detail.supports_reasoning > 0 },
       ...model,
-      supported_apis: detail.endpoints?.flatMap((endpoint) =>
-        endpoint.suitable_api?.split(',') ?? []
+      supported_apis: endpoints.flatMap((endpoint) =>
+        isRecord(endpoint) ? endpoint.suitable_api?.split(',') ?? [] : []
+      ),
+      flat_prices: flatPrices(detail),
+      variable_pricings: endpoints.flatMap((endpoint) =>
+        isRecord(endpoint) ? variablePricings(endpoint) : []
       ),
     });
   }
