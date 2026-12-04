@@ -16,9 +16,7 @@ export function createZenMuxPlugin(planKind, options) {
       provider.npm ??= PROTOCOL_APIS.chat.npm;
       provider.api ??= PROTOCOL_APIS.chat.url;
       provider.models ??= {};
-      // magpie asks a decision model its questions here, at
-      // <api>/systemone, which this plugin sends on to the decision API
-      // ZenMux serves that model on.
+      // magpie asks decision questions at <api>/systemone
       provider.decide = true;
     },
     provider: {

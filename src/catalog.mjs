@@ -19,18 +19,12 @@ export async function getModelCatalog() {
   return pending;
 }
 
-// lastCatalog is the model directory as it was last read whole, without
-// asking for it again: what a request that only needs to know a model goes
-// to, so a directory that is down never stops one. undefined until one
-// has been read.
 export function lastCatalog() {
   return cachedCatalog;
 }
 
-// refreshCatalog reads the directory again and keeps what it read. A
-// caller who stops waiting gets its own reason back, whatever the read
-// does; a read that fails is answered with the last directory read whole,
-// so a directory that is down stops no request that a snapshot can serve.
+// a caller who stops waiting gets its own reason back, whatever the read
+// does; a read that fails is answered with the last directory read whole
 export async function refreshCatalog(signal) {
   const read = getModelCatalog();
   try {
@@ -46,24 +40,17 @@ export async function refreshCatalog(signal) {
   }
 }
 
-// aborted is a promise that rejects when signal stops, so a caller that
-// goes away while the directory is being read is not left waiting for it.
 function aborted(signal) {
   return new Promise((_, reject) => {
     signal.addEventListener('abort', () => reject(signal.reason), { once: true });
   });
 }
 
-// findCatalogModel is the model the directory has for id, from the last
-// directory read whole when there is one: a caller that only needs to know
-// which API a model goes to is never left waiting on a read.
 export async function findCatalogModel(id, signal) {
   const catalog = cachedCatalog ?? await refreshCatalog(signal);
   return catalog.models.find((model) => model.id === id);
 }
 
-// variablePricings are the frontend's own price records for an endpoint:
-// its variable_pricings is a JSON string, or a list as it is.
 function variablePricings(endpoint) {
   const raw = endpoint.variable_pricings;
   if (Array.isArray(raw)) return raw;
@@ -76,9 +63,6 @@ function variablePricings(endpoint) {
   }
 }
 
-// flatPrices are the prices the frontend gives as plain numbers, which
-// /models leaves out for the models only it lists (the decision models
-// served on System One) and for a video model priced by the second.
 function flatPrices(detail) {
   return {
     prompt: detail.pricing_prompt,
@@ -88,17 +72,13 @@ function flatPrices(detail) {
   };
 }
 
-// endpointDiscount is the discount an endpoint is running, as the frontend
-// gives it: "1" where none is, "0.9" for a tenth off, "" where it says
-// nothing of one. 1 where it says nothing usable.
 function endpointDiscount(endpoint) {
   const discount = Number(endpoint.pricing_discount);
   return Number.isFinite(discount) && discount > 0 && discount <= 1 ? discount : 1;
 }
 
-// endpointPricings are each endpoint's own price records with the discount
-// that endpoint is running, so a rate is taken down by its own endpoint's
-// discount and no other's.
+// each endpoint's records with that endpoint's own discount, so a rate is
+// taken down by its own endpoint's and no other's
 function endpointPricings(endpoints) {
   return endpoints.filter(isRecord).flatMap((endpoint) =>
     variablePricings(endpoint).map((records) => [records, endpointDiscount(endpoint)])

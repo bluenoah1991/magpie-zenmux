@@ -21,30 +21,20 @@ const INFERENCE_PATHS = new Set([
 ]);
 const GEMINI_PATH =
   /^\/api\/vertex-ai\/v1\/models\/([^/]+)\/([^/]+):(streamGenerateContent|generateContent)$/u;
-// VIDEOS_PATH is magpie's OpenAI-shaped videos API under the plugin's base:
-// POST /videos starts one, GET /videos/{id} says how it goes and
-// GET /videos/{id}/content sends its bytes. The loader's base ends in /v1,
-// so the path arrives without it; one that carries it is the same request.
-// The id may hold slashes, as magpie hands back the id this plugin
-// answered with as it stands.
+// the loader's base ends in /v1, so the path arrives without it, and the
+// id may hold slashes: magpie hands it back as it stands in the path
 const VIDEOS_PATH = /^(?:\/api\/v1)?\/videos(?:\/.+?)?(?:\/content)?$/u;
-// SYSTEM_ONE_PATH is where magpie asks a decision model its questions: the
-// base it gave the provider, with /systemone after it.
 const SYSTEM_ONE_PATH = /^(?:\/api\/v1)?\/systemone$/u;
 
 export function getModelApi(model) {
   const outputs = model.output_modalities;
-  // a model that draws or makes videos is asked through this plugin's own
-  // APIs, on the protocol its other outputs go on: Gemini for a picture,
-  // Chat Completions for a video. A model that also holds a conversation
-  // keeps that protocol, so a Gemini Omni that answers both stays a chat
-  // model while its video output goes to magpie's videos API.
+  // a model that makes videos or draws is asked through this plugin's own
+  // APIs, on the protocol its other outputs go on, so one that also holds a
+  // conversation keeps that protocol
   if (outputs.includes('image') && !outputs.includes('text')) {
     return getImageProtocol(model) ? { id: model.id, ...PROTOCOL_APIS.gemini } : undefined;
   }
   if (outputs.includes('video') && !outputs.includes('text')) {
-    // a video model served on an API this plugin doesn't speak
-    // (interactions) is left out, as a model on no protocol is.
     return isVideoModel(model) ? { id: model.id, ...PROTOCOL_APIS.chat } : undefined;
   }
   if (isDecisionModel(model)) {
@@ -74,18 +64,13 @@ function getImageProtocol(model) {
   return ['gemini', 'images', 'imagen'].find((api) => model.supported_apis?.includes(api));
 }
 
-// videoRequest is a request at magpie's videos API, with the model it is
-// for when it starts one: undefined for any other request. The id is
-// whatever follows /videos/, which may hold slashes: magpie hands the id
-// this plugin answered with back as it stands in the path, escaped for a
-// URL, and may escape it again on the way. It is unescaped until nothing
-// is left to unescape, which is the id as it was written.
 function videoRequest(url) {
   const match = /^(?:\/api\/v1)?\/videos(?:\/(.+?))?(\/content)?$/u.exec(url.pathname);
   if (!match) return undefined;
   let id = match[1];
   if (id !== undefined) {
     try {
+      // magpie may escape the id once more on the way back
       for (let escaped = id;;) {
         const once = decodeURIComponent(escaped);
         if (once === escaped) break;
@@ -116,9 +101,8 @@ export function validateInferenceUrl(input) {
   return url;
 }
 
-// answerSystemOne answers a question at magpie's System One API for the
-// model it names, at the decision API ZenMux serves that model on.
-// undefined for any other request.
+// a question may be asked of any model ZenMux answers questions on, one
+// that holds a conversation too
 export async function answerSystemOne(fetchKey, catalog, request, url) {
   if (!SYSTEM_ONE_PATH.test(url.pathname)) return undefined;
   if (request.method !== 'POST') {
@@ -126,10 +110,6 @@ export async function answerSystemOne(fetchKey, catalog, request, url) {
   }
   const body = await request.json();
   const model = catalog.models.find((candidate) => candidate.id === body?.model);
-  // a question asked here may be asked of any model ZenMux answers
-  // questions on, one that holds a conversation too (openai/gpt-6-luna);
-  // which of them the model list marks as decision models is the list's
-  // business, not this request's
   if (!model || decisionAPI(model) === undefined) {
     return jsonAnswer(400, {
       error: { message: `${body?.model} is not a decision model ZenMux serves` },
@@ -149,17 +129,11 @@ export async function answerSystemOne(fetchKey, catalog, request, url) {
   }
 }
 
-// answerVideo answers a request at magpie's videos API: what ZenMux says
-// of the video, in OpenAI's shape, or its bytes. What goes wrong is an
-// answer too, as magpie reads a refusal from a plugin's fetch; a caller
-// who went away is not answered at all. Asking after a video reads the
-// model and the vendor's id out of the id itself, so it needs no model
-// directory: catalog may be undefined for one.
+// asking after a video reads what it needs out of the id itself, so
+// catalog may be undefined for one
 export async function answerVideo(fetchKey, catalog, request, url) {
   const video = videoRequest(url);
   if (!video) return undefined;
-  // a path under /videos/ whose id didn't read is this plugin's to answer,
-  // not the vendor's: nothing else may be asked with the key
   if (video.hasId && video.id === undefined) {
     return jsonAnswer(400, {
       error: { message: 'this is not the id of a video this plugin is making' },
@@ -216,8 +190,6 @@ async function answerOneVideo(fetchKey, catalog, request, video) {
   return jsonAnswer(200, await pollVideo(fetchKey, video.id, request.signal));
 }
 
-// statusOfError is the status a refusal is answered with: the one ZenMux
-// gave, when it answered at all, else 502 for anything else.
 function statusOfError(error) {
   const said = /^ZenMux answered (\d{3})/u.exec(error?.message ?? '');
   const status = said ? Number(said[1]) : 502;
@@ -231,12 +203,6 @@ function jsonAnswer(status, body) {
   });
 }
 
-// routeRequest turns a request at magpie's Gemini API into the ZenMux
-// request it goes out as: the same call for a model that answers Gemini,
-// and the Images or Imagen API for a model that draws. A model is only
-// known from the directory, so one that can't be read leaves the request
-// unable to be routed: it is refused rather than sent to an API the model
-// may not serve.
 export async function routeRequest(request, url) {
   const match = url.pathname.match(GEMINI_PATH);
   if (!match) return { request };

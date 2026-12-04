@@ -1,18 +1,10 @@
 import { API_BASE_URL } from './constants.mjs';
 import { isRecord } from './validation.mjs';
 
-// ZenMux serves decision models on two APIs: TypeSafe's System One, which
-// magpie asks a decision model on, and OpenAI's Decisions. Magpie asks in
-// System One's shape whichever the model answers on, so a model on
-// Decisions is translated the way magpie translates them
-// (provider/decisions_wire.go).
-
 const SYSTEM_ONE_FIELDS = ['model', 'state', 'questions', 'images'];
 const DECISIONS_PATH = '/decisions';
 const SYSTEM_ONE_PATH = '/systemone';
 
-// decisionAPI is the API model answers decision questions on:
-// 'systemone', 'decisions', or undefined where it answers none.
 export function decisionAPI(model) {
   const apis = model.supported_apis ?? [];
   if (apis.includes('systemone')) return 'systemone';
@@ -20,10 +12,8 @@ export function decisionAPI(model) {
   return undefined;
 }
 
-// isDecisionModel is whether model answers decision questions rather than
-// holding a conversation: it gives decisions and no text, on an API this
-// plugin speaks. One that gives both (openai/gpt-6-luna) stays a chat
-// model: magpie hides a plugin's decision model from every agent.
+// one that gives both (openai/gpt-6-luna) stays a chat model: magpie hides
+// a plugin's decision model from every agent
 export function isDecisionModel(model) {
   return Array.isArray(model.output_modalities)
     && model.output_modalities.includes('decisions')
@@ -31,25 +21,16 @@ export function isDecisionModel(model) {
     && decisionAPI(model) !== undefined;
 }
 
-// orderedObject is a JSON object's keys in the order they were written,
-// and their values as JSON.
 function orderedObject(value) {
   if (!isRecord(value)) return undefined;
   return { keys: Object.keys(value), values: Object.values(value) };
 }
 
-// isJSONObjects is what Decisions' input_json takes: an object, or a list
-// of objects.
 function isJSONObjects(value) {
   if (isRecord(value)) return true;
   return Array.isArray(value) && value.length > 0 && value.every(isRecord);
 }
 
-// criteriaOf is a System One question's criteria: a list of names, or an
-// object of names to descriptions, in order. A score's list may hold
-// objects naming their level ("label", with a "description"), which is how
-// a level is written when it is more than a name. The levels are kept as
-// they were written, for the legend to echo.
 function criteriaOf(criteria) {
   if (Array.isArray(criteria) && criteria.length > 0) {
     return {
@@ -80,19 +61,13 @@ function criteriaOf(criteria) {
   };
 }
 
-// asText is a question's instructions or criteria as OpenAI's Decisions
-// API takes them: a string as it is, and anything System One accepts
-// besides a string (an object or an array of what the question is to
-// judge) as its JSON text, so nothing a caller wrote is left out.
+// System One takes an object or an array for instructions and criteria
+// where Decisions takes a string, so they go as their JSON text
 function asText(value) {
   if (typeof value === 'string') return value;
   return JSON.stringify(value);
 }
 
-// noulInstructions is a noul question's instructions with what its
-// criteria say of yes and no appended: OpenAI's Decisions API has no
-// place for them, and a question sent without them is judged by its
-// instructions alone.
 function noulInstructions(question) {
   const instructions = asText(question.instructions ?? '');
   const criteria = question.criteria;
@@ -105,10 +80,6 @@ function noulInstructions(question) {
   return [instructions, ...said].filter((part) => part !== '').join('\n');
 }
 
-// asDecisions is a System One request as OpenAI's Decisions API asks it,
-// its questions' names in order, and the levels each score question was
-// asked with, in order: Decisions answers a score by level number, which
-// System One names by its description.
 function asDecisions(request) {
   for (const key of Object.keys(request)) {
     if (!SYSTEM_ONE_FIELDS.includes(key)) {
@@ -174,7 +145,6 @@ function asDecisions(request) {
             `questions.${name}: its criteria are neither a list of names nor an object of them`,
           );
         }
-        // the levels as they were written, for the legend to echo
         levels[name] = criteria.written;
         out.type = 'score';
         out.levels = criteria.names.map((label, j) => {
@@ -194,10 +164,8 @@ function asDecisions(request) {
   return { request: { model: request.model, input, questions }, keys: ordered.keys, levels };
 }
 
-// asSystemOne is a Decisions answer as System One gives it: each answer
-// under its question's name, a score's probabilities keyed by level number
-// with its legend mapping each back to the description it was asked with,
-// and its usage's input and output tokens.
+// Decisions answers a score by level number; System One keys the
+// probabilities by it and names the levels in a legend
 function asSystemOne(answer, keys, levels) {
   if (!isRecord(answer) || !Array.isArray(answer.answers)) {
     throw new Error("ZenMux's answer is not a Decisions answer");
@@ -225,9 +193,6 @@ function asSystemOne(answer, keys, levels) {
         break;
       }
       case 'score': {
-        // Decisions answers a score by the number of each level it was
-        // given; System One keys the probabilities by that number and
-        // names the levels again in a legend, as they were asked with.
         const asked = levels[name] ?? [];
         const legend = {};
         asked.forEach((level, index) => {
@@ -263,8 +228,6 @@ function asSystemOne(answer, keys, levels) {
   };
 }
 
-// answerDecision answers a System One request for model at the API it is
-// served on. undefined when model answers no decision API.
 export async function answerDecision(fetchKey, model, request) {
   const api = decisionAPI(model);
   if (api === undefined) return undefined;

@@ -5,10 +5,6 @@ import { getModelApi } from './request-routing.mjs';
 import { isModelId, isRecord } from './validation.mjs';
 
 const INPUT_MODALITIES = ['text', 'image', 'audio', 'video', 'file'];
-
-// pricedModalities are the kinds of output a model is priced for through
-// magpie's per-token cost; a video is priced by the second, which has no
-// place in it, and says so in its tag.
 const OUTPUT_MODALITIES = ['text', 'image', 'video'];
 
 function positiveInteger(value, fallback) {
@@ -45,9 +41,8 @@ function mapModel(model, api, planKind, capabilities) {
     variants: reasoning ? getReasoningVariants(known) : {},
   };
   if (decision) {
-    // magpie asks a decision model on System One and keeps it out of every
-    // agent's chat list; what it gives is left unsaid, so magpie lists it
-    // whole rather than dropping it as a model that gives no chat
+    // what it gives is left unsaid, so magpie lists it whole rather than
+    // dropping it as a model that gives no chat
     result.decides = true;
   } else {
     result.capabilities.output = {
@@ -56,14 +51,9 @@ function mapModel(model, api, planKind, capabilities) {
       video: videoOutput,
     };
   }
-  // Pay As You Go is billed in dollars, so its prices are shown: a video
-  // in its tag, every other model in its cost. Builder Plan is billed in
-  // Flows, and lists no price at all.
+  // Builder Plan is billed in Flows and lists no price at all
   if (planKind === 'payg') {
     if (videoOutput) {
-      // a video is billed by the second or by the million video tokens,
-      // which magpie's per-token cost has no place for: it says what it
-      // costs in its tag and is left unpriced
       const tag = videoTag(model.pricings, model.endpoint_pricings);
       if (tag) result.tag = tag;
     } else {
