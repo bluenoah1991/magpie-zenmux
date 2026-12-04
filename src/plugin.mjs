@@ -16,6 +16,8 @@ export function createZenMuxPlugin(planKind, options) {
       provider.npm ??= PROTOCOL_APIS.chat.npm;
       provider.api ??= PROTOCOL_APIS.chat.url;
       provider.models ??= {};
+      // magpie asks decision questions at <api>/systemone
+      provider.decide = true;
     },
     provider: {
       id: plan.id,

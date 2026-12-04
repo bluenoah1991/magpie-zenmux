@@ -19,9 +19,70 @@ export async function getModelCatalog() {
   return pending;
 }
 
-export async function findCatalogModel(id) {
-  const catalog = cachedCatalog ?? await getModelCatalog();
+export function lastCatalog() {
+  return cachedCatalog;
+}
+
+// a caller who stops waiting gets its own reason back, whatever the read
+// does; a read that fails is answered with the last directory read whole
+export async function refreshCatalog(signal) {
+  const read = getModelCatalog();
+  try {
+    if (signal) {
+      signal.throwIfAborted();
+      await Promise.race([read, aborted(signal)]);
+    }
+    return await read;
+  } catch (error) {
+    if (signal?.aborted) throw signal.reason;
+    if (cachedCatalog) return cachedCatalog;
+    throw error;
+  }
+}
+
+function aborted(signal) {
+  return new Promise((_, reject) => {
+    signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+  });
+}
+
+export async function findCatalogModel(id, signal) {
+  const catalog = cachedCatalog ?? await refreshCatalog(signal);
   return catalog.models.find((model) => model.id === id);
+}
+
+function variablePricings(endpoint) {
+  const raw = endpoint.variable_pricings;
+  if (Array.isArray(raw)) return raw;
+  if (typeof raw !== 'string' || raw === '') return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function flatPrices(detail) {
+  return {
+    prompt: detail.pricing_prompt,
+    completion: detail.pricing_completion,
+    cache_read: detail.pricing_input_cache_read,
+    cache_write: detail.pricing_input_cache_write,
+  };
+}
+
+function endpointDiscount(endpoint) {
+  const discount = Number(endpoint.pricing_discount);
+  return Number.isFinite(discount) && discount > 0 && discount <= 1 ? discount : 1;
+}
+
+// each endpoint's records with that endpoint's own discount, so a rate is
+// taken down by its own endpoint's and no other's
+function endpointPricings(endpoints) {
+  return endpoints.filter(isRecord).flatMap((endpoint) =>
+    variablePricings(endpoint).map((records) => [records, endpointDiscount(endpoint)])
+  );
 }
 
 async function loadCatalog() {
@@ -37,6 +98,7 @@ async function loadCatalog() {
   for (const detail of details.data) {
     if (!isRecord(detail) || !isModelId(detail.slug)) continue;
     const model = models.get(detail.slug);
+    const endpoints = Array.isArray(detail.endpoints) ? detail.endpoints : [];
     models.set(detail.slug, {
       id: detail.slug,
       display_name: detail.name,
@@ -46,9 +108,14 @@ async function loadCatalog() {
       max_tokens: detail.max_completion_tokens,
       capabilities: { reasoning: detail.supports_reasoning > 0 },
       ...model,
-      supported_apis: detail.endpoints?.flatMap((endpoint) =>
-        endpoint.suitable_api?.split(',') ?? []
+      supported_apis: endpoints.flatMap((endpoint) =>
+        isRecord(endpoint) ? endpoint.suitable_api?.split(',') ?? [] : []
       ),
+      flat_prices: flatPrices(detail),
+      variable_pricings: endpoints.flatMap((endpoint) =>
+        isRecord(endpoint) ? variablePricings(endpoint) : []
+      ),
+      endpoint_pricings: endpointPricings(endpoints),
     });
   }
   return { models: [...models.values()], capabilities };
