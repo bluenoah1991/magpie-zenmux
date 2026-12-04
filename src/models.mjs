@@ -17,6 +17,7 @@ function mapModel(model, api, planKind, capabilities) {
   const imageOutput = model.output_modalities.includes('image');
   const videoOutput = model.output_modalities.includes('video');
   const decision = isDecisionModel(model);
+  const textOutput = model.output_modalities.includes('text');
   const modalities = Array.isArray(model.input_modalities) ? model.input_modalities : ['text'];
   const input = Object.fromEntries(
     INPUT_MODALITIES.map((name) => [name, modalities.includes(name)]),
@@ -31,7 +32,9 @@ function mapModel(model, api, planKind, capabilities) {
     api,
     capabilities: {
       reasoning,
-      toolcall: imageOutput || videoOutput || decision
+      // a model that only draws, makes videos or answers questions has no
+      // tool calling; one that holds a conversation keeps it
+      toolcall: imageOutput || (!textOutput && (videoOutput || decision))
         ? false
         : (model.capabilities?.tool_call ?? known?.tool_call) !== false,
       attachment: Boolean(input.image || input.file),
