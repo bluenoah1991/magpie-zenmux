@@ -44,6 +44,7 @@ function mapModel(model, api, planKind, capabilities) {
   const known = getModelCapabilities(model.id, capabilities);
   const reasoning = model.capabilities?.reasoning === true;
   const imageOutput = model.output_modalities.includes('image');
+  const videoOutput = model.output_modalities.includes('video');
   const modalities = Array.isArray(model.input_modalities) ? model.input_modalities : ['text'];
   const input = Object.fromEntries(
     INPUT_MODALITIES.map((name) => [name, modalities.includes(name)]),
@@ -58,12 +59,15 @@ function mapModel(model, api, planKind, capabilities) {
     api,
     capabilities: {
       reasoning,
-      toolcall: imageOutput ? false : (model.capabilities?.tool_call ?? known?.tool_call) !== false,
+      toolcall: imageOutput || videoOutput
+        ? false
+        : (model.capabilities?.tool_call ?? known?.tool_call) !== false,
       attachment: Boolean(input.image || input.file),
       input,
       output: {
         text: model.output_modalities.includes('text'),
         image: imageOutput,
+        video: videoOutput,
       },
     },
     limit: { context, output },
@@ -86,7 +90,11 @@ export function mapModelCatalog(data, planKind, allowlist, capabilities) {
       || !Array.isArray(model.output_modalities)
     ) continue;
     validModelCount++;
-    if (!model.output_modalities.some((kind) => kind === 'text' || kind === 'image')) continue;
+    if (
+      !model.output_modalities.some((kind) =>
+        kind === 'text' || kind === 'image' || kind === 'video'
+      )
+    ) continue;
     if (allowedModels && !allowedModels.has(model.id)) continue;
     const api = getModelApi(model);
     if (api) models[model.id] = mapModel(model, api, planKind, capabilities);

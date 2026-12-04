@@ -1,19 +1,32 @@
 import { findCatalogModel } from './catalog.mjs';
 import { API_BASE_URL, GEMINI_BASE_URL, PROTOCOL_APIS } from './constants.mjs';
 import { createImageGeneration, createImagePrediction } from './images.mjs';
+import { isVideoModel, pollVideo, startVideo, videoContent } from './videos.mjs';
 
 const API_ORIGIN = new URL(API_BASE_URL).origin;
 const INFERENCE_PATHS = new Set([
   '/api/v1/chat/completions',
   '/api/v1/responses',
   '/api/anthropic/v1/messages',
+  '/api/v1/videos',
 ]);
 const GEMINI_PATH =
   /^\/api\/vertex-ai\/v1\/models\/([^/]+)\/([^/]+):(streamGenerateContent|generateContent)$/u;
+// VIDEOS_PATH is magpie's OpenAI-shaped videos API under the plugin's base:
+// POST /videos starts one, GET /videos/{id} says how it goes and
+// GET /videos/{id}/content sends its bytes. The loader's base ends in /v1,
+// so the path arrives without it; one that carries it is the same request.
+const VIDEOS_PATH = /^(?:\/api\/v1)?\/videos(?:\/([^/]+)(\/content)?)?$/u;
 
 export function getModelApi(model) {
   if (model.output_modalities.includes('image')) {
     return getImageProtocol(model) ? { id: model.id, ...PROTOCOL_APIS.gemini } : undefined;
+  }
+  if (model.output_modalities.includes('video')) {
+    // a video model is asked at magpie's videos API, which this plugin
+    // answers itself; one served on an API it doesn't speak (interactions)
+    // is left out, as a model on no protocol is.
+    return isVideoModel(model) ? { id: model.id, ...PROTOCOL_APIS.chat } : undefined;
   }
   const id = model.id.toLowerCase();
   const minimaxVersion = /^minimax\/minimax-m(\d+)(?:[.-]|$)/u.exec(id);
@@ -39,6 +52,17 @@ function getImageProtocol(model) {
   return ['gemini', 'images', 'imagen'].find((api) => model.supported_apis?.includes(api));
 }
 
+// videoRequest is a request at magpie's videos API, with the model it is
+// for when it starts one: undefined for any other request.
+function videoRequest(url) {
+  const match = url.pathname.match(VIDEOS_PATH);
+  if (!match) return undefined;
+  return {
+    id: match[1] ? decodeURIComponent(match[1]) : undefined,
+    content: match[2] !== undefined,
+  };
+}
+
 export function validateInferenceUrl(input) {
   let url;
   try {
@@ -48,11 +72,68 @@ export function validateInferenceUrl(input) {
   }
   if (
     url.origin !== API_ORIGIN || url.username || url.password
-    || (!INFERENCE_PATHS.has(url.pathname) && !GEMINI_PATH.test(url.pathname))
+    || (!INFERENCE_PATHS.has(url.pathname) && !GEMINI_PATH.test(url.pathname)
+      && !VIDEOS_PATH.test(url.pathname))
   ) {
     throw new Error('Refusing to send a ZenMux API key to an unexpected endpoint');
   }
   return url;
+}
+
+// answerVideo answers a request at magpie's videos API: what ZenMux says
+// of the video, in OpenAI's shape, or its bytes. What goes wrong is an
+// answer too, as magpie reads a refusal from a plugin's fetch.
+export async function answerVideo(fetchKey, catalog, request, url) {
+  const video = videoRequest(url);
+  if (!video) return undefined;
+  try {
+    return await answerOneVideo(fetchKey, catalog, request, video);
+  } catch (error) {
+    return jsonAnswer(statusOfError(error), {
+      error: { message: error?.message ?? String(error) },
+    });
+  }
+}
+
+async function answerOneVideo(fetchKey, catalog, request, video) {
+  if (video.id === undefined) {
+    if (request.method !== 'POST') {
+      return jsonAnswer(405, { error: { message: 'method not allowed' } });
+    }
+    const body = await request.json();
+    const model = typeof body?.model === 'string' ? body.model : '';
+    const started = await startVideo(fetchKey, catalog, { ...body, model });
+    return jsonAnswer(200, started);
+  }
+  if (video.content) {
+    const content = await videoContent(fetchKey, video.id);
+    if (content.bytes) {
+      return new Response(content.bytes, { status: content.status, headers: content.headers });
+    }
+    return new Response(content.body, {
+      status: content.status,
+      headers: { 'content-type': 'application/json' },
+    });
+  }
+  if (request.method !== 'GET') {
+    return jsonAnswer(405, { error: { message: 'method not allowed' } });
+  }
+  return jsonAnswer(200, await pollVideo(fetchKey, video.id));
+}
+
+// statusOfError is the status a refusal is answered with: the one ZenMux
+// gave, when it answered at all, else 502 for anything else.
+function statusOfError(error) {
+  const said = /^ZenMux answered (\d{3})/u.exec(error?.message ?? '');
+  const status = said ? Number(said[1]) : 502;
+  return status >= 400 && status <= 599 ? status : 502;
+}
+
+function jsonAnswer(status, body) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'content-type': 'application/json' },
+  });
 }
 
 export async function routeRequest(request, url) {
