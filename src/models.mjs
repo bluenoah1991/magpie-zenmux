@@ -56,14 +56,20 @@ function mapModel(model, api, planKind, capabilities) {
       video: videoOutput,
     };
   }
-  if (videoOutput) {
-    // a video is billed by the second, which magpie's per-token cost has no
-    // place for: it says what it costs in its tag and is left unpriced
-    const tag = videoTag(model.pricings, model.variable_pricings);
-    if (tag) result.tag = tag;
-  } else if (planKind === 'payg') {
-    const cost = modelCost(model.pricings, model.flat_prices);
-    if (cost) result.cost = cost;
+  // Pay As You Go is billed in dollars, so its prices are shown: a video
+  // in its tag, every other model in its cost. Builder Plan is billed in
+  // Flows, and lists no price at all.
+  if (planKind === 'payg') {
+    if (videoOutput) {
+      // a video is billed by the second or by the million video tokens,
+      // which magpie's per-token cost has no place for: it says what it
+      // costs in its tag and is left unpriced
+      const tag = videoTag(model.pricings, model.variable_pricings, model.discounts);
+      if (tag) result.tag = tag;
+    } else {
+      const cost = modelCost(model.pricings, model.flat_prices, model.variable_pricings);
+      if (cost) result.cost = cost;
+    }
   }
   return result;
 }

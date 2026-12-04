@@ -19,6 +19,25 @@ export async function getModelCatalog() {
   return pending;
 }
 
+// lastCatalog is the model directory as it was last read whole, without
+// asking for it again: what a request that only needs to know a model goes
+// to, so a directory that is down never stops one. undefined until one
+// has been read.
+export function lastCatalog() {
+  return cachedCatalog;
+}
+
+// refreshCatalog reads the directory again and keeps what it read, even
+// when it fails, for the requests that only need the last one.
+export async function refreshCatalog() {
+  try {
+    return await getModelCatalog();
+  } catch (error) {
+    if (cachedCatalog) return cachedCatalog;
+    throw error;
+  }
+}
+
 export async function findCatalogModel(id) {
   const catalog = cachedCatalog ?? await getModelCatalog();
   return catalog.models.find((model) => model.id === id);
@@ -48,6 +67,16 @@ function flatPrices(detail) {
     cache_read: detail.pricing_input_cache_read,
     cache_write: detail.pricing_input_cache_write,
   };
+}
+
+// endpointDiscounts are the discounts the endpoints a model is served on
+// are running, as the frontend gives them: "1" where none is, "0.9" for a
+// tenth off, "" where it says nothing of one.
+function endpointDiscounts(endpoints) {
+  return endpoints
+    .filter(isRecord)
+    .map((endpoint) => Number(endpoint.pricing_discount))
+    .filter((discount) => Number.isFinite(discount) && discount > 0 && discount <= 1);
 }
 
 async function loadCatalog() {
@@ -80,6 +109,7 @@ async function loadCatalog() {
       variable_pricings: endpoints.flatMap((endpoint) =>
         isRecord(endpoint) ? variablePricings(endpoint) : []
       ),
+      discounts: endpointDiscounts(endpoints),
     });
   }
   return { models: [...models.values()], capabilities };

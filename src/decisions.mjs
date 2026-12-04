@@ -80,7 +80,9 @@ function criteriaOf(criteria) {
 }
 
 // asDecisions is a System One request as OpenAI's Decisions API asks it,
-// and its questions' names in order.
+// its questions' names in order, and the levels each score question was
+// asked with, in order: Decisions answers a score by level number, which
+// System One names by its description.
 function asDecisions(request) {
   for (const key of Object.keys(request)) {
     if (!SYSTEM_ONE_FIELDS.includes(key)) {
@@ -112,6 +114,7 @@ function asDecisions(request) {
   if (!ordered || ordered.keys.length === 0) {
     throw new Error('"questions" is an object of questions by name');
   }
+  const levels = {};
   const questions = ordered.keys.map((name, i) => {
     const question = ordered.values[i];
     if (!isRecord(question)) throw new Error(`questions.${name} is not a question`);
@@ -144,6 +147,7 @@ function asDecisions(request) {
             `questions.${name}: its criteria are neither a list of names nor an object of them`,
           );
         }
+        levels[name] = criteria.names;
         out.type = 'score';
         out.levels = criteria.names.map((label, j) => {
           const level = { label };
@@ -159,12 +163,14 @@ function asDecisions(request) {
     }
     return out;
   });
-  return { request: { model: request.model, input, questions }, keys: ordered.keys };
+  return { request: { model: request.model, input, questions }, keys: ordered.keys, levels };
 }
 
 // asSystemOne is a Decisions answer as System One gives it: each answer
-// under its question's name, its usage's input and output tokens.
-function asSystemOne(answer, keys) {
+// under its question's name, a score's probabilities keyed by level number
+// with its legend mapping each back to the description it was asked with,
+// and its usage's input and output tokens.
+function asSystemOne(answer, keys, levels) {
   if (!isRecord(answer) || !Array.isArray(answer.answers)) {
     throw new Error("ZenMux's answer is not a Decisions answer");
   }
@@ -191,14 +197,28 @@ function asSystemOne(answer, keys) {
         break;
       }
       case 'score': {
+        // Decisions answers a score by the number of each level it was
+        // given; System One keys the probabilities by that number and
+        // names the levels again in a legend.
+        const asked = levels[name] ?? [];
+        const legend = {};
+        asked.forEach((label, index) => {
+          legend[String(index)] = label;
+        });
         const probabilities = {};
         for (const entry of one.probabilities ?? []) {
-          if (isRecord(entry)) probabilities[entry.label] = entry.probability;
+          if (!isRecord(entry)) continue;
+          const index = Number(entry.value);
+          const key = Number.isInteger(index) && index >= 0
+            ? String(index)
+            : (typeof entry.label === 'string' ? entry.label : text(entry.value));
+          probabilities[key] = entry.probability;
         }
         answers[name] = {
           type: 'score',
           score: one.score,
           confidence: one.confidence,
+          legend,
           probabilities,
         };
         break;
@@ -246,7 +266,7 @@ export async function answerDecision(fetchKey, model, request) {
   if (!response.ok) return { status: response.status, body: said };
   let answer;
   try {
-    answer = asSystemOne(JSON.parse(said), translated.keys);
+    answer = asSystemOne(JSON.parse(said), translated.keys, translated.levels);
   } catch (error) {
     return {
       status: 502,

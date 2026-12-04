@@ -1,6 +1,6 @@
 import { findCatalogModel } from './catalog.mjs';
 import { API_BASE_URL, GEMINI_BASE_URL, PROTOCOL_APIS } from './constants.mjs';
-import { answerDecision, isDecisionModel } from './decisions.mjs';
+import { answerDecision, decisionAPI, isDecisionModel } from './decisions.mjs';
 import { createImageGeneration, createImagePrediction } from './images.mjs';
 import { isVideoModel, pollVideo, startVideo, videoContent } from './videos.mjs';
 
@@ -18,7 +18,9 @@ const GEMINI_PATH =
 // POST /videos starts one, GET /videos/{id} says how it goes and
 // GET /videos/{id}/content sends its bytes. The loader's base ends in /v1,
 // so the path arrives without it; one that carries it is the same request.
-const VIDEOS_PATH = /^(?:\/api\/v1)?\/videos(?:\/([^/]+)(\/content)?)?$/u;
+// The id may hold slashes, as magpie hands back the id this plugin
+// answered with as it stands.
+const VIDEOS_PATH = /^(?:\/api\/v1)?\/videos(?:\/.+?)?(?:\/content)?$/u;
 // SYSTEM_ONE_PATH is where magpie asks a decision model its questions: the
 // base it gave the provider, with /systemone after it.
 const SYSTEM_ONE_PATH = /^(?:\/api\/v1)?\/systemone$/u;
@@ -63,14 +65,28 @@ function getImageProtocol(model) {
 }
 
 // videoRequest is a request at magpie's videos API, with the model it is
-// for when it starts one: undefined for any other request.
+// for when it starts one: undefined for any other request. The id is
+// whatever follows /videos/, which may hold slashes: magpie hands the id
+// this plugin answered with back as it stands in the path, escaped for a
+// URL, and may escape it again on the way. It is unescaped until nothing
+// is left to unescape, which is the id as it was written.
 function videoRequest(url) {
-  const match = url.pathname.match(VIDEOS_PATH);
+  const match = /^(?:\/api\/v1)?\/videos(?:\/(.+?))?(\/content)?$/u.exec(url.pathname);
   if (!match) return undefined;
-  return {
-    id: match[1] ? decodeURIComponent(match[1]) : undefined,
-    content: match[2] !== undefined,
-  };
+  let id = match[1];
+  if (id !== undefined) {
+    try {
+      for (let escaped = id; ; ) {
+        const once = decodeURIComponent(escaped);
+        if (once === escaped) break;
+        escaped = once;
+        id = once;
+      }
+    } catch {
+      return undefined;
+    }
+  }
+  return { id, content: match[2] !== undefined };
 }
 
 export function validateInferenceUrl(input) {
@@ -100,7 +116,11 @@ export async function answerSystemOne(fetchKey, catalog, request, url) {
   }
   const body = await request.json();
   const model = catalog.models.find((candidate) => candidate.id === body?.model);
-  if (!model || !isDecisionModel(model)) {
+  // a question asked here may be asked of any model ZenMux answers
+  // questions on, one that holds a conversation too (openai/gpt-6-luna);
+  // which of them the model list marks as decision models is the list's
+  // business, not this request's
+  if (!model || decisionAPI(model) === undefined) {
     return jsonAnswer(400, {
       error: { message: `${body?.model} is not a decision model ZenMux serves` },
     });
@@ -112,6 +132,7 @@ export async function answerSystemOne(fetchKey, catalog, request, url) {
       headers: { 'content-type': 'application/json' },
     });
   } catch (error) {
+    if (error?.name === 'AbortError') throw error;
     return jsonAnswer(statusOfError(error), {
       error: { message: error?.message ?? String(error) },
     });
@@ -120,13 +141,17 @@ export async function answerSystemOne(fetchKey, catalog, request, url) {
 
 // answerVideo answers a request at magpie's videos API: what ZenMux says
 // of the video, in OpenAI's shape, or its bytes. What goes wrong is an
-// answer too, as magpie reads a refusal from a plugin's fetch.
+// answer too, as magpie reads a refusal from a plugin's fetch; a caller
+// who went away is not answered at all. Asking after a video reads the
+// model and the vendor's id out of the id itself, so it needs no model
+// directory: catalog may be undefined for one.
 export async function answerVideo(fetchKey, catalog, request, url) {
   const video = videoRequest(url);
   if (!video) return undefined;
   try {
     return await answerOneVideo(fetchKey, catalog, request, video);
   } catch (error) {
+    if (error?.name === 'AbortError') throw error;
     return jsonAnswer(statusOfError(error), {
       error: { message: error?.message ?? String(error) },
     });
@@ -140,11 +165,14 @@ async function answerOneVideo(fetchKey, catalog, request, video) {
     }
     const body = await request.json();
     const model = typeof body?.model === 'string' ? body.model : '';
-    const started = await startVideo(fetchKey, catalog, { ...body, model });
+    if (!catalog) {
+      return jsonAnswer(503, { error: { message: "ZenMux's model directory is unavailable" } });
+    }
+    const started = await startVideo(fetchKey, catalog, { ...body, model }, request.signal);
     return jsonAnswer(200, started);
   }
   if (video.content) {
-    const content = await videoContent(fetchKey, video.id);
+    const content = await videoContent(fetchKey, video.id, request.signal);
     if (content.bytes) {
       return new Response(content.bytes, { status: content.status, headers: content.headers });
     }
@@ -156,7 +184,7 @@ async function answerOneVideo(fetchKey, catalog, request, video) {
   if (request.method !== 'GET') {
     return jsonAnswer(405, { error: { message: 'method not allowed' } });
   }
-  return jsonAnswer(200, await pollVideo(fetchKey, video.id));
+  return jsonAnswer(200, await pollVideo(fetchKey, video.id, request.signal));
 }
 
 // statusOfError is the status a refusal is answered with: the one ZenMux
@@ -178,7 +206,10 @@ export async function routeRequest(request, url) {
   const match = url.pathname.match(GEMINI_PATH);
   if (!match) return { request };
   const [, provider, name, operation] = match;
-  const model = await findCatalogModel(`${provider}/${name}`);
+  // a directory that can't be read leaves the request as the client sent
+  // it: the model is asked as a chat model, which ZenMux answers or refuses
+  // itself, rather than the call failing on a directory that is down
+  const model = await findCatalogModel(`${provider}/${name}`).catch(() => undefined);
   const image = model?.output_modalities?.includes('image');
   const imageProtocol = image ? getImageProtocol(model) : undefined;
   url = new URL(
