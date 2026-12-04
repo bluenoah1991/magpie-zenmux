@@ -27,18 +27,20 @@ export function lastCatalog() {
   return cachedCatalog;
 }
 
-// refreshCatalog reads the directory again and keeps what it read, even
-// when it fails, for the requests that only need the last one. The caller's
-// signal stops its own wait, not the read others may be sharing.
+// refreshCatalog reads the directory again and keeps what it read. A
+// caller who stops waiting gets its own reason back, whatever the read
+// does; a read that fails is answered with the last directory read whole,
+// so a directory that is down stops no request that a snapshot can serve.
 export async function refreshCatalog(signal) {
   const read = getModelCatalog();
-  if (signal) {
-    signal.throwIfAborted();
-    await Promise.race([read, aborted(signal)]);
-  }
   try {
+    if (signal) {
+      signal.throwIfAborted();
+      await Promise.race([read, aborted(signal)]);
+    }
     return await read;
   } catch (error) {
+    if (signal?.aborted) throw signal.reason;
     if (cachedCatalog) return cachedCatalog;
     throw error;
   }
@@ -52,8 +54,11 @@ function aborted(signal) {
   });
 }
 
-export async function findCatalogModel(id) {
-  const catalog = cachedCatalog ?? await getModelCatalog();
+// findCatalogModel is the model the directory has for id, from the last
+// directory read whole when there is one: a caller that only needs to know
+// which API a model goes to is never left waiting on a read.
+export async function findCatalogModel(id, signal) {
+  const catalog = cachedCatalog ?? await refreshCatalog(signal);
   return catalog.models.find((model) => model.id === id);
 }
 
@@ -83,14 +88,21 @@ function flatPrices(detail) {
   };
 }
 
-// endpointDiscounts are the discounts the endpoints a model is served on
-// are running, as the frontend gives them: "1" where none is, "0.9" for a
-// tenth off, "" where it says nothing of one.
-function endpointDiscounts(endpoints) {
-  return endpoints
-    .filter(isRecord)
-    .map((endpoint) => Number(endpoint.pricing_discount))
-    .filter((discount) => Number.isFinite(discount) && discount > 0 && discount <= 1);
+// endpointDiscount is the discount an endpoint is running, as the frontend
+// gives it: "1" where none is, "0.9" for a tenth off, "" where it says
+// nothing of one. 1 where it says nothing usable.
+function endpointDiscount(endpoint) {
+  const discount = Number(endpoint.pricing_discount);
+  return Number.isFinite(discount) && discount > 0 && discount <= 1 ? discount : 1;
+}
+
+// endpointPricings are each endpoint's own price records with the discount
+// that endpoint is running, so a rate is taken down by its own endpoint's
+// discount and no other's.
+function endpointPricings(endpoints) {
+  return endpoints.filter(isRecord).flatMap((endpoint) =>
+    variablePricings(endpoint).map((records) => [records, endpointDiscount(endpoint)])
+  );
 }
 
 async function loadCatalog() {
@@ -123,7 +135,7 @@ async function loadCatalog() {
       variable_pricings: endpoints.flatMap((endpoint) =>
         isRecord(endpoint) ? variablePricings(endpoint) : []
       ),
-      discounts: endpointDiscounts(endpoints),
+      endpoint_pricings: endpointPricings(endpoints),
     });
   }
   return { models: [...models.values()], capabilities };

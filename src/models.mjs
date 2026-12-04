@@ -64,7 +64,7 @@ function mapModel(model, api, planKind, capabilities) {
       // a video is billed by the second or by the million video tokens,
       // which magpie's per-token cost has no place for: it says what it
       // costs in its tag and is left unpriced
-      const tag = videoTag(model.pricings, model.variable_pricings, model.discounts);
+      const tag = videoTag(model.pricings, model.endpoint_pricings);
       if (tag) result.tag = tag;
     } else {
       const cost = modelCost(model.pricings, model.flat_prices, model.variable_pricings);

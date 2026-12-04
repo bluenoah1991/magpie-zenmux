@@ -56,8 +56,9 @@ function cacheWritePrice(pricings) {
   if (plain !== undefined) return plain;
   const short = uniformPrice(pricings?.input_cache_write_5_min);
   const long = uniformPrice(pricings?.input_cache_write_1_h);
-  if (short === undefined || long === undefined || short !== long) return undefined;
-  return short;
+  if (short !== undefined && long !== undefined) return short === long ? short : undefined;
+  // only one length is listed, and magpie's one rate is what it costs
+  return short ?? long;
 }
 
 // modelCost is a model's price as magpie takes it (plugin.Cost), or
@@ -68,7 +69,7 @@ function cacheWritePrice(pricings) {
 // the whole model unpriced rather than priced at one of its rates, which
 // magpie would then bill every call at.
 export function modelCost(pricings, flat, variable) {
-  if (!representable(pricings)) return undefined;
+  if (!representable(pricings, variable)) return undefined;
   const cost = { input: 0, output: 0, cache: {} };
   let priced = false;
   // /models names the prompt price "prompt"; the frontend's flat prices
@@ -88,12 +89,14 @@ export function modelCost(pricings, flat, variable) {
   return cost;
 }
 
-// representable is whether every token price ZenMux lists for a model is
-// one magpie's price can hold: a single USD rate per million tokens, with
-// no condition on it. A fee listed another way (by the picture, by the
-// pixel, at more than one rate) is one it cannot hold, so the model is
-// left unpriced rather than billed at part of its price.
-function representable(pricings) {
+// representable is whether every fee ZenMux lists for a model is one
+// magpie's price can hold: a single USD rate per million tokens, with no
+// condition on it, and nothing billed for a kind of token magpie counts
+// inside one of its three numbers at another rate. A fee listed another
+// way (by the picture, by the pixel, at more than one rate) is one it
+// cannot hold, so the model is left unpriced rather than billed at part of
+// its price.
+function representable(pricings, variable) {
   const tokenFees = [
     'prompt',
     'completion',
@@ -112,38 +115,42 @@ function representable(pricings) {
   const short = uniformPrice(pricings?.input_cache_write_5_min);
   const long = uniformPrice(pricings?.input_cache_write_1_h);
   if (short !== undefined && long !== undefined && short !== long) return false;
-  return true;
+  // the frontend's own fees for what a model takes or gives besides text:
+  // a picture or a video is billed apart from the tokens, so a rate for it
+  // would be applied to tokens it has nothing to do with
+  return !mediaFee(variable);
 }
 
-// feeRange is every rate a frontend fee item holds, with the one unit
-// they are in. undefined where they are in no unit, or in more than one.
-function feeRange(variable, fee) {
-  const rates = [];
-  let unit;
+// mediaFee is whether the frontend lists a fee for anything a model takes
+// or gives besides text tokens, at a rate above zero.
+function mediaFee(variable) {
+  const media = [
+    'image',
+    'image_input',
+    'image_output',
+    'image_input_cache',
+    'audio',
+    'audio_input',
+    'audio_cache_read',
+    'video',
+    'audio_and_video',
+    'request',
+  ];
   for (const item of variable ?? []) {
-    if (!isRecord(item) || item.feeItemCode !== fee) continue;
+    if (!isRecord(item) || !media.includes(item.feeItemCode)) continue;
     for (const record of item.feeRecords ?? []) {
-      if (!isRecord(record)) continue;
-      const charge = (record.components ?? []).find((part) =>
-        isRecord(part) && part.code === 'chargeUnit'
-      );
-      const said = isRecord(charge) ? charge.value : undefined;
-      const rate = Number(record.feeRate);
-      if (!Number.isFinite(rate) || rate < 0) continue;
-      if (unit === undefined) unit = said;
-      else if (unit !== said) return undefined;
-      rates.push(rate);
+      if (isRecord(record) && Number(record.feeRate) > 0) return true;
     }
   }
-  return rates.length > 0 ? { rates, unit } : undefined;
+  return false;
 }
 
 // videoRates are what a video costs in each unit it is billed in: the
-// rates /models lists for it, which are what is charged now, else the
-// frontend's own records with the discount the endpoints it is served on
-// are running, which are its prices before that discount. Rates in
-// different units are kept apart, so a range never mixes them.
-function videoRates(pricings, variable, discounts) {
+// rates /models lists for it, which are what is charged now, else each
+// endpoint's own records taken down by that endpoint's discount, which
+// are its prices before it. Rates in different units are kept apart, so a
+// range never mixes them.
+function videoRates(pricings, endpointPricings) {
   const byUnit = new Map();
   const take = (value, unit) => {
     const rate = Number(value);
@@ -158,12 +165,19 @@ function videoRates(pricings, variable, discounts) {
     }
   }
   if (byUnit.size > 0) return byUnit;
-  const discount = discounts.length > 0 ? Math.min(...discounts) : 1;
-  const factor = discount > 0 && discount <= 1 ? discount : 1;
-  for (const fee of VIDEO_FEES) {
-    const said = feeRange(variable, fee);
-    if (!said) continue;
-    for (const rate of said.rates) take(rate * factor, said.unit);
+  // each endpoint's records are its own prices before that endpoint's
+  // discount, so each is taken down by its own and none by another's
+  for (const [records, discount] of endpointPricings ?? []) {
+    if (!isRecord(records) || !VIDEO_FEES.includes(records.feeItemCode)) continue;
+    const factor = Number.isFinite(discount) && discount > 0 && discount <= 1 ? discount : 1;
+    for (const record of records.feeRecords ?? []) {
+      if (!isRecord(record)) continue;
+      const charge = (record.components ?? []).find((part) =>
+        isRecord(part) && part.code === 'chargeUnit'
+      );
+      if (!isRecord(charge)) continue;
+      take(Number(record.feeRate) * factor, charge.value);
+    }
   }
   return byUnit;
 }
@@ -180,8 +194,8 @@ function trimPrice(value) {
 // video tokens. undefined where ZenMux gives no price, gives it in a unit
 // that isn't one of these, or gives it in more than one unit, which a
 // single range can't say.
-export function videoTag(pricings, variable, discounts) {
-  const byUnit = videoRates(pricings, variable, discounts);
+export function videoTag(pricings, endpointPricings) {
+  const byUnit = videoRates(pricings, endpointPricings);
   if (byUnit.size !== 1) return undefined;
   const [[unit, rates]] = [...byUnit];
   // /models names the unit perMTokens and perSecond; the frontend's own

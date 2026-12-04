@@ -9,6 +9,9 @@ const UNSUPPORTED_IMAGE =
   'the Vertex AI videos API takes an image as data: URL bytes, not an http(s) address: send the image inline';
 const ONE_VIDEO_ONLY =
   'this plugin answers one video per request: number_of_videos must be 1 or left out';
+const BAD_CONTENT =
+  'content must be an array of text items and image_url, video_url or audio_url items with a url';
+const BAD_TASK_ID = 'this is not the id of a video this plugin is making';
 
 // ClientError is a request this plugin turns away before asking ZenMux:
 // the caller's to fix, so it is answered 400.
@@ -86,25 +89,66 @@ function secondsToDuration(seconds) {
   return Number.isFinite(value) && value > 0 ? Math.round(value) : undefined;
 }
 
-// nativeBody is f as ZenMux's native videos API takes it.
-function nativeBody(model, f) {
-  const content = [];
-  if (f.prompt) content.push({ type: 'text', text: f.prompt });
-  if (f.input_reference) content.push(mediaItem('image_url', 'first_frame', f.input_reference));
-  if (f.last_frame) content.push(mediaItem('image_url', 'last_frame', f.last_frame));
-  for (const url of f.reference_images ?? []) {
-    content.push(mediaItem('image_url', 'reference_image', url));
+// NATIVE_MEDIA are the media items ZenMux's native content array takes:
+// the type it is named by and the field its address is read from.
+const NATIVE_MEDIA = {
+  image_url: 'url',
+  video_url: 'url',
+  audio_url: 'url',
+};
+
+// nativeContent is the content array a caller sent as it is, where it is
+// one ZenMux can take: a text item, and media items of a type it knows
+// with an address. undefined for anything else, which is refused rather
+// than sent on as a task made without it.
+function nativeContent(content) {
+  if (!Array.isArray(content)) return undefined;
+  const out = [];
+  for (const item of content) {
+    if (!isRecord(item)) return undefined;
+    if (item.type === 'text') {
+      if (typeof item.text !== 'string' || item.text === '') return undefined;
+      out.push({ type: 'text', text: item.text });
+      continue;
+    }
+    const field = NATIVE_MEDIA[item.type];
+    if (!field) return undefined;
+    const address = item[item.type];
+    const url = isRecord(address) ? address[field] : undefined;
+    if (typeof url !== 'string' || url === '') return undefined;
+    const kept = { type: item.type, [item.type]: { url } };
+    if (typeof item.role === 'string' && item.role !== '') kept.role = item.role;
+    out.push(kept);
   }
-  // the reference audio and video a caller gives go as they came: this
-  // plugin answers one video per task, and these are what it is made from
-  for (
-    const [field, type, role] of [
-      ['reference_audio', 'audio_url', 'reference_audio'],
-      ['reference_video', 'video_url', 'reference_video'],
-    ]
-  ) {
-    const url = f[field];
-    if (typeof url === 'string' && url !== '') content.push(mediaItem(type, role, url));
+  return out;
+}
+
+// nativeBody is f as ZenMux's native videos API takes it. A caller that
+// sent a content array of its own is asking for exactly those items, so
+// they go as they came and the shorthand fields beside them are left out
+// rather than added to them.
+function nativeBody(model, f) {
+  const given = nativeContent(f.content);
+  if (given === undefined && f.content !== undefined) throw new ClientError(BAD_CONTENT);
+  const content = given ?? [];
+  if (given === undefined) {
+    if (f.prompt) content.push({ type: 'text', text: f.prompt });
+    if (f.input_reference) {
+      content.push(mediaItem('image_url', 'first_frame', f.input_reference));
+    }
+    if (f.last_frame) content.push(mediaItem('image_url', 'last_frame', f.last_frame));
+    for (const url of f.reference_images ?? []) {
+      content.push(mediaItem('image_url', 'reference_image', url));
+    }
+    for (
+      const [field, type, role] of [
+        ['reference_audio', 'audio_url', 'reference_audio'],
+        ['reference_video', 'video_url', 'reference_video'],
+      ]
+    ) {
+      const url = f[field];
+      if (typeof url === 'string' && url !== '') content.push(mediaItem(type, role, url));
+    }
   }
   const body = { model, content };
   const resolution = f.resolution ?? sizeToResolution(f.size);
@@ -463,9 +507,9 @@ function servedModel(parsed, data) {
 // it is making.
 async function askAfter(fetchKey, id, signal) {
   const parsed = parseVideoID(id);
-  if (!parsed) throw new Error('this is not the id of a video this plugin is making');
+  if (!parsed) throw new ClientError(BAD_TASK_ID);
   const at = videoURLs(parsed);
-  if (!at) throw new Error('this is not the id of a video this plugin is making');
+  if (!at) throw new ClientError(BAD_TASK_ID);
   const response = await fetchKey(at.poll, {
     method: at.method,
     headers: at.body ? { 'content-type': 'application/json' } : {},

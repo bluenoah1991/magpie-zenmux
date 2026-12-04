@@ -80,20 +80,28 @@ function criteriaOf(criteria) {
   };
 }
 
+// asText is a question's instructions or criteria as OpenAI's Decisions
+// API takes them: a string as it is, and anything System One accepts
+// besides a string (an object or an array of what the question is to
+// judge) as its JSON text, so nothing a caller wrote is left out.
+function asText(value) {
+  if (typeof value === 'string') return value;
+  return JSON.stringify(value);
+}
+
 // noulInstructions is a noul question's instructions with what its
 // criteria say of yes and no appended: OpenAI's Decisions API has no
 // place for them, and a question sent without them is judged by its
 // instructions alone.
 function noulInstructions(question) {
-  const instructions = typeof question.instructions === 'string' ? question.instructions : '';
+  const instructions = asText(question.instructions ?? '');
   const criteria = question.criteria;
-  if (!isRecord(criteria)) return question.instructions;
+  if (!isRecord(criteria)) return instructions;
   const said = [];
-  if (typeof criteria.true === 'string' && criteria.true !== '') said.push(`Yes: ${criteria.true}`);
-  if (typeof criteria.false === 'string' && criteria.false !== '') {
-    said.push(`No: ${criteria.false}`);
+  for (const [key, word] of [['true', 'Yes'], ['false', 'No']]) {
+    if (criteria[key] === undefined || criteria[key] === null || criteria[key] === '') continue;
+    said.push(`${word}: ${asText(criteria[key])}`);
   }
-  if (said.length === 0) return question.instructions;
   return [instructions, ...said].filter((part) => part !== '').join('\n');
 }
 
@@ -136,7 +144,7 @@ function asDecisions(request) {
   const questions = ordered.keys.map((name, i) => {
     const question = ordered.values[i];
     if (!isRecord(question)) throw new Error(`questions.${name} is not a question`);
-    const out = { name, instructions: question.instructions };
+    const out = { name, instructions: asText(question.instructions) };
     const options = question.criteria ?? question.choices;
     switch (question.type) {
       case 'noul':

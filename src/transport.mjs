@@ -107,6 +107,12 @@ export async function createInferenceLoader(plan, getAuth) {
         ?? (catalog ? await answerSystemOne(send, catalog, request, url) : undefined);
       if (own) return own;
       const route = await routeRequest(request, url);
+      if (route.unavailable) {
+        return new Response(
+          JSON.stringify({ error: { message: route.unavailable } }),
+          { status: 503, headers: { 'content-type': 'application/json' } },
+        );
+      }
       request = route.request;
       request.signal.throwIfAborted();
       // the routed request goes out through the same door, which checks

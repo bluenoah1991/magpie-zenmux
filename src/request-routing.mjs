@@ -33,18 +33,21 @@ const VIDEOS_PATH = /^(?:\/api\/v1)?\/videos(?:\/.+?)?(?:\/content)?$/u;
 const SYSTEM_ONE_PATH = /^(?:\/api\/v1)?\/systemone$/u;
 
 export function getModelApi(model) {
-  if (model.output_modalities.includes('image')) {
+  const outputs = model.output_modalities;
+  // a model that draws or makes videos is asked through this plugin's own
+  // APIs, on the protocol its other outputs go on: Gemini for a picture,
+  // Chat Completions for a video. A model that also holds a conversation
+  // keeps that protocol, so a Gemini Omni that answers both stays a chat
+  // model while its video output goes to magpie's videos API.
+  if (outputs.includes('image') && !outputs.includes('text')) {
     return getImageProtocol(model) ? { id: model.id, ...PROTOCOL_APIS.gemini } : undefined;
   }
-  if (model.output_modalities.includes('video')) {
-    // a video model is asked at magpie's videos API, which this plugin
-    // answers itself; one served on an API it doesn't speak (interactions)
-    // is left out, as a model on no protocol is.
+  if (outputs.includes('video') && !outputs.includes('text')) {
+    // a video model served on an API this plugin doesn't speak
+    // (interactions) is left out, as a model on no protocol is.
     return isVideoModel(model) ? { id: model.id, ...PROTOCOL_APIS.chat } : undefined;
   }
   if (isDecisionModel(model)) {
-    // a decision model is asked at magpie's System One API, which this
-    // plugin answers itself; one served on no decision API is left out.
     return { id: model.id, ...PROTOCOL_APIS.chat };
   }
   const id = model.id.toLowerCase();
@@ -139,7 +142,7 @@ export async function answerSystemOne(fetchKey, catalog, request, url) {
       headers: { 'content-type': 'application/json' },
     });
   } catch (error) {
-    if (error?.name === 'AbortError') throw error;
+    if (error?.name === 'AbortError' || error?.name === 'TimeoutError') throw error;
     return jsonAnswer(statusOfError(error), {
       error: { message: error?.message ?? String(error) },
     });
@@ -228,14 +231,23 @@ function jsonAnswer(status, body) {
   });
 }
 
+// routeRequest turns a request at magpie's Gemini API into the ZenMux
+// request it goes out as: the same call for a model that answers Gemini,
+// and the Images or Imagen API for a model that draws. A model is only
+// known from the directory, so one that can't be read leaves the request
+// unable to be routed: it is refused rather than sent to an API the model
+// may not serve.
 export async function routeRequest(request, url) {
   const match = url.pathname.match(GEMINI_PATH);
   if (!match) return { request };
   const [, provider, name, operation] = match;
-  // a directory that can't be read leaves the request as the client sent
-  // it: the model is asked as a chat model, which ZenMux answers or refuses
-  // itself, rather than the call failing on a directory that is down
-  const model = await findCatalogModel(`${provider}/${name}`).catch(() => undefined);
+  let model;
+  try {
+    model = await findCatalogModel(`${provider}/${name}`, request.signal);
+  } catch (error) {
+    if (error?.name === 'AbortError' || error?.name === 'TimeoutError') throw error;
+    return { unavailable: `ZenMux's model directory is unavailable: ${error?.message ?? error}` };
+  }
   const image = model?.output_modalities?.includes('image');
   const imageProtocol = image ? getImageProtocol(model) : undefined;
   url = new URL(
