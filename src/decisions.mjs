@@ -1,13 +1,11 @@
 import { API_BASE_URL } from './constants.mjs';
 import { isRecord } from './validation.mjs';
 
-// ZenMux serves decision models on two APIs: TypeSafe's System One
-// (POST /systemone, which magpie asks a decision model on) and OpenAI's
-// Decisions (POST /decisions). Magpie asks the plugin in System One's
-// shape whatever the model answers on, so a model on OpenAI's Decisions is
-// asked there, its request and its answer translated the way magpie
-// translates them (provider/decisions_wire.go): the same questions, in the
-// same order, under the same names.
+// ZenMux serves decision models on two APIs: TypeSafe's System One, which
+// magpie asks a decision model on, and OpenAI's Decisions. Magpie asks in
+// System One's shape whichever the model answers on, so a model on
+// Decisions is translated the way magpie translates them
+// (provider/decisions_wire.go).
 
 const SYSTEM_ONE_FIELDS = ['model', 'state', 'questions', 'images'];
 const DECISIONS_PATH = '/decisions';
@@ -50,7 +48,8 @@ function isJSONObjects(value) {
 // criteriaOf is a System One question's criteria: a list of names, or an
 // object of names to descriptions, in order. A score's list may hold
 // objects naming their level ("label", with a "description"), which is how
-// a level is written when it is more than a name.
+// a level is written when it is more than a name. The levels are kept as
+// they were written, for the legend to echo.
 function criteriaOf(criteria) {
   if (Array.isArray(criteria) && criteria.length > 0) {
     return {
@@ -65,6 +64,7 @@ function criteriaOf(criteria) {
         if (isRecord(entry) && typeof entry.description === 'string') return entry.description;
         return '';
       }),
+      written: criteria,
     };
   }
   const ordered = orderedObject(criteria);
@@ -76,7 +76,25 @@ function criteriaOf(criteria) {
       if (value === null) return '';
       return JSON.stringify(value);
     }),
+    written: ordered.values,
   };
+}
+
+// noulInstructions is a noul question's instructions with what its
+// criteria say of yes and no appended: OpenAI's Decisions API has no
+// place for them, and a question sent without them is judged by its
+// instructions alone.
+function noulInstructions(question) {
+  const instructions = typeof question.instructions === 'string' ? question.instructions : '';
+  const criteria = question.criteria;
+  if (!isRecord(criteria)) return question.instructions;
+  const said = [];
+  if (typeof criteria.true === 'string' && criteria.true !== '') said.push(`Yes: ${criteria.true}`);
+  if (typeof criteria.false === 'string' && criteria.false !== '') {
+    said.push(`No: ${criteria.false}`);
+  }
+  if (said.length === 0) return question.instructions;
+  return [instructions, ...said].filter((part) => part !== '').join('\n');
 }
 
 // asDecisions is a System One request as OpenAI's Decisions API asks it,
@@ -124,6 +142,7 @@ function asDecisions(request) {
       case 'noul':
       case 'boolean':
         out.type = 'predicate';
+        out.instructions = noulInstructions(question);
         break;
       case 'choice': {
         const criteria = criteriaOf(options);
@@ -147,7 +166,8 @@ function asDecisions(request) {
             `questions.${name}: its criteria are neither a list of names nor an object of them`,
           );
         }
-        levels[name] = criteria.names;
+        // the levels as they were written, for the legend to echo
+        levels[name] = criteria.written;
         out.type = 'score';
         out.levels = criteria.names.map((label, j) => {
           const level = { label };
@@ -199,11 +219,11 @@ function asSystemOne(answer, keys, levels) {
       case 'score': {
         // Decisions answers a score by the number of each level it was
         // given; System One keys the probabilities by that number and
-        // names the levels again in a legend.
+        // names the levels again in a legend, as they were asked with.
         const asked = levels[name] ?? [];
         const legend = {};
-        asked.forEach((label, index) => {
-          legend[String(index)] = label;
+        asked.forEach((level, index) => {
+          legend[String(index)] = level;
         });
         const probabilities = {};
         for (const entry of one.probabilities ?? []) {

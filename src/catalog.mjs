@@ -28,14 +28,28 @@ export function lastCatalog() {
 }
 
 // refreshCatalog reads the directory again and keeps what it read, even
-// when it fails, for the requests that only need the last one.
-export async function refreshCatalog() {
+// when it fails, for the requests that only need the last one. The caller's
+// signal stops its own wait, not the read others may be sharing.
+export async function refreshCatalog(signal) {
+  const read = getModelCatalog();
+  if (signal) {
+    signal.throwIfAborted();
+    await Promise.race([read, aborted(signal)]);
+  }
   try {
-    return await getModelCatalog();
+    return await read;
   } catch (error) {
     if (cachedCatalog) return cachedCatalog;
     throw error;
   }
+}
+
+// aborted is a promise that rejects when signal stops, so a caller that
+// goes away while the directory is being read is not left waiting for it.
+function aborted(signal) {
+  return new Promise((_, reject) => {
+    signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+  });
 }
 
 export async function findCatalogModel(id) {

@@ -2,7 +2,14 @@ import { findCatalogModel } from './catalog.mjs';
 import { API_BASE_URL, GEMINI_BASE_URL, PROTOCOL_APIS } from './constants.mjs';
 import { answerDecision, decisionAPI, isDecisionModel } from './decisions.mjs';
 import { createImageGeneration, createImagePrediction } from './images.mjs';
-import { isVideoModel, pollVideo, startVideo, videoContent } from './videos.mjs';
+import {
+  ClientError,
+  isVideoModel,
+  pollVideo,
+  startVideo,
+  UpstreamError,
+  videoContent,
+} from './videos.mjs';
 
 const API_ORIGIN = new URL(API_BASE_URL).origin;
 const INFERENCE_PATHS = new Set([
@@ -76,17 +83,17 @@ function videoRequest(url) {
   let id = match[1];
   if (id !== undefined) {
     try {
-      for (let escaped = id; ; ) {
+      for (let escaped = id;;) {
         const once = decodeURIComponent(escaped);
         if (once === escaped) break;
         escaped = once;
         id = once;
       }
     } catch {
-      return undefined;
+      id = undefined;
     }
   }
-  return { id, content: match[2] !== undefined };
+  return { id, hasId: match[1] !== undefined, content: match[2] !== undefined };
 }
 
 export function validateInferenceUrl(input) {
@@ -148,10 +155,29 @@ export async function answerSystemOne(fetchKey, catalog, request, url) {
 export async function answerVideo(fetchKey, catalog, request, url) {
   const video = videoRequest(url);
   if (!video) return undefined;
+  // a path under /videos/ whose id didn't read is this plugin's to answer,
+  // not the vendor's: nothing else may be asked with the key
+  if (video.hasId && video.id === undefined) {
+    return jsonAnswer(400, {
+      error: { message: 'this is not the id of a video this plugin is making' },
+    });
+  }
   try {
     return await answerOneVideo(fetchKey, catalog, request, video);
   } catch (error) {
-    if (error?.name === 'AbortError') throw error;
+    if (error?.name === 'AbortError' || error?.name === 'TimeoutError') throw error;
+    if (error instanceof ClientError) {
+      return jsonAnswer(400, { error: { message: error.message } });
+    }
+    if (error instanceof UpstreamError) {
+      return new Response(error.body, {
+        status: error.status,
+        headers: {
+          'content-type': 'application/json',
+          ...(error.retryAfter ? { 'retry-after': error.retryAfter } : {}),
+        },
+      });
+    }
     return jsonAnswer(statusOfError(error), {
       error: { message: error?.message ?? String(error) },
     });

@@ -3,6 +3,16 @@ import { isRecord } from './validation.mjs';
 
 const VIDEO_PATH = '/videos';
 const VIDEO_ID_PREFIX = 'zmx';
+// Why a request is turned away before ZenMux is asked: each is a client's
+// mistake to fix, so it is answered 400 rather than as a vendor failure.
+const UNSUPPORTED_IMAGE =
+  'the Vertex AI videos API takes an image as data: URL bytes, not an http(s) address: send the image inline';
+const ONE_VIDEO_ONLY =
+  'this plugin answers one video per request: number_of_videos must be 1 or left out';
+
+// ClientError is a request this plugin turns away before asking ZenMux:
+// the caller's to fix, so it is answered 400.
+export class ClientError extends Error {}
 
 // nativeVideoAPIs are the ZenMux video APIs a model is served on, in the
 // order they are preferred: the native protocol takes the vendor's own
@@ -85,6 +95,17 @@ function nativeBody(model, f) {
   for (const url of f.reference_images ?? []) {
     content.push(mediaItem('image_url', 'reference_image', url));
   }
+  // the reference audio and video a caller gives go as they came: this
+  // plugin answers one video per task, and these are what it is made from
+  for (
+    const [field, type, role] of [
+      ['reference_audio', 'audio_url', 'reference_audio'],
+      ['reference_video', 'video_url', 'reference_video'],
+    ]
+  ) {
+    const url = f[field];
+    if (typeof url === 'string' && url !== '') content.push(mediaItem(type, role, url));
+  }
   const body = { model, content };
   const resolution = f.resolution ?? sizeToResolution(f.size);
   if (resolution) body.resolution = resolution;
@@ -108,15 +129,16 @@ function nativeBody(model, f) {
   return body;
 }
 
-// vertexImage is a picture as Vertex AI's videos API takes one: the bytes
-// of a data: URL on their own with the media type beside them, a bare
-// base64 string as its bytes, and an http(s) URL as a file URI. undefined
-// for anything else, which has no place there.
+// vertexImage is a picture as ZenMux's Vertex AI videos API takes one:
+// the bytes of a data: URL on their own with the media type beside them,
+// or a bare base64 string as its bytes. An http(s) address has no place
+// there — the API takes no URI for an image — so it is refused rather than
+// sent as one ZenMux can't read.
 function vertexImage(source) {
   if (typeof source !== 'string' || source === '') return undefined;
   const data = /^data:([^;,]+);base64,(.+)$/su.exec(source);
   if (data) return { bytesBase64Encoded: data[2], mimeType: data[1] };
-  if (/^https?:\/\//u.test(source)) return { fileUri: source };
+  if (/^https?:\/\//u.test(source)) throw new ClientError(UNSUPPORTED_IMAGE);
   if (/^[A-Za-z0-9+/]+=*$/u.test(source)) return { bytesBase64Encoded: source };
   return undefined;
 }
@@ -150,7 +172,6 @@ function vertexBody(model, f) {
       ['negative_prompt', 'negativePrompt'],
       ['enhance_prompt', 'enhancePrompt'],
       ['person_generation', 'personGeneration'],
-      ['number_of_videos', 'sampleCount'],
       ['fps', 'fps'],
     ]
   ) {
@@ -163,13 +184,10 @@ function vertexBody(model, f) {
 
 // videoID is the id this plugin answers with for a video ZenMux is making
 // on model with its own id. It carries model and api, so a poll, which has
-// no body to name a model in, still knows both. Magpie keeps this id as
-// the vendor's, base64-encoded inside its own, and hands it back as it
-// was, escaped for a URL path segment: so each of its three parts is
-// escaped here, and a poll reads them back whether it is handed the id as
-// it was written or as it arrived in a URL. The parts are told apart by
-// ";", which encodeURIComponent escapes wherever it is in the vendor's id,
-// so nothing in one is ever a separator.
+// no body to name a model in, still knows both. Magpie keeps it as the
+// vendor's inside its own id and hands it back escaped for a URL path
+// segment, so each of its three parts is escaped here and ";" tells them
+// apart: encodeURIComponent escapes ";" wherever the vendor's id has one.
 const VIDEO_ID_SEPARATOR = ';';
 
 export function videoID(model, api, theirs) {
@@ -178,18 +196,39 @@ export function videoID(model, api, theirs) {
   }`;
 }
 
-// parseVideoID reads the id videoID wrote, as it stands once the URL it
-// came in has been unescaped: three parts told apart by ";", each already
-// unescaped.
+// parseVideoID reads an id this plugin wrote, as it stands once the URL it
+// came in has been unescaped. Both encodings are read: the one written
+// now, and the base64url one written before it, which tasks still being
+// made were started with.
 function parseVideoID(id) {
   if (typeof id !== 'string' || !id.startsWith(`${VIDEO_ID_PREFIX}-`)) return undefined;
-  const parts = id.slice(VIDEO_ID_PREFIX.length + 1).split(VIDEO_ID_SEPARATOR);
-  if (parts.length !== 3) return undefined;
-  const [model, api, theirs] = parts;
+  const body = id.slice(VIDEO_ID_PREFIX.length + 1);
+  if (body.includes(VIDEO_ID_SEPARATOR)) {
+    const parts = body.split(VIDEO_ID_SEPARATOR);
+    if (parts.length !== 3) return undefined;
+    const [model, api, theirs] = parts;
+    return validVideoID(model, api, theirs);
+  }
+  let written;
+  try {
+    written = JSON.parse(base64urlDecode(body));
+  } catch {
+    return undefined;
+  }
+  if (!isRecord(written)) return undefined;
+  return validVideoID(written.m, written.a, written.t);
+}
+
+function validVideoID(model, api, theirs) {
   if (typeof model !== 'string' || model === '') return undefined;
   if (typeof theirs !== 'string' || theirs === '') return undefined;
   if (api !== NATIVE_API && api !== VERTEX_API) return undefined;
   return { model, api, theirs };
+}
+
+function base64urlDecode(value) {
+  const padded = value.replaceAll('-', '+').replaceAll('_', '/');
+  return atob(padded + '='.repeat((4 - (padded.length % 4)) % 4));
 }
 
 // submitURL is where a video on model is started at api.
@@ -201,22 +240,13 @@ function submitURL(model, api) {
   return `${GEMINI_BASE_URL}/publishers/${publisher}/models/${name}:predictLongRunning`;
 }
 
-// pollURL is where api says how the video theirs is going.
-function pollURL(model, api, theirs) {
-  if (api === NATIVE_API) return `${API_BASE_URL}${VIDEO_PATH}/${theirs}`;
-  const slash = model.indexOf('/');
-  const publisher = model.slice(0, slash);
-  const name = model.slice(slash + 1);
-  return `${GEMINI_BASE_URL}/publishers/${publisher}/models/${name}:fetchPredictOperation`;
-}
-
 // videoURLs are the addresses a video's own API is asked at, and nothing
 // else: a task id is the caller's, so the model and the vendor's id in it
 // are checked before a key is sent anywhere with them. The vendor's id
 // goes in a path segment or a JSON body, never in the host or the path.
 function videoURLs(parsed) {
   const model = parsed.model;
-  if (!/^[^\s/]+\/[^\s/]+$/u.test(model)) return undefined;
+  if (!/^[^\s/?#]+\/[^\s/?#]+$/u.test(model)) return undefined;
   if (parsed.api === NATIVE_API) {
     if (!/^[A-Za-z0-9._-]+$/u.test(parsed.theirs)) return undefined;
     return {
@@ -225,17 +255,17 @@ function videoURLs(parsed) {
     };
   }
   // the operation name ZenMux answers with:
-  // publishers/<publisher>/models/<name>/operations/<id>
+  // publishers/<publisher>/models/<name>/operations/<id>, which must be
+  // the operation of the model the id names
+  const publisher = model.slice(0, model.indexOf('/'));
   const name = model.slice(model.indexOf('/') + 1);
-  const operation = new RegExp(
-    `^publishers/${
-      model.slice(0, model.indexOf('/'))
-    }/models/${name}/operations/([A-Za-z0-9._-]+)$`,
-    'u',
-  ).exec(parsed.theirs);
-  if (!operation) return undefined;
+  const operation = `publishers/${publisher}/models/${name}/operations/`;
+  const suffix = parsed.theirs.startsWith(operation)
+    ? parsed.theirs.slice(operation.length)
+    : undefined;
+  if (!suffix || !/^[A-Za-z0-9._-]+$/u.test(suffix)) return undefined;
   return {
-    poll: pollURL(model, VERTEX_API, operation[1]),
+    poll: `${GEMINI_BASE_URL}/publishers/${publisher}/models/${name}:fetchPredictOperation`,
     method: 'POST',
     body: JSON.stringify({ operationName: parsed.theirs }),
   };
@@ -297,30 +327,74 @@ function videoObject(id, model, theirs, data) {
   return obj;
 }
 
-// videoURL is where a finished video's bytes are, from what api answered.
-function videoURL(api, data) {
+// videoURLs are where a finished video's bytes are, from what api
+// answered: the first one it has.
+function videoURLsOf(api, data) {
   if (api === NATIVE_API) {
     const content = isRecord(data.content) ? data.content : undefined;
     const url = content?.video_url;
-    return typeof url === 'string' && url !== '' ? url : undefined;
+    return typeof url === 'string' && url !== '' ? [url] : [];
   }
   const response = isRecord(data.response) ? data.response : undefined;
-  const videos = Array.isArray(response?.videos) ? response.videos : [];
-  for (const video of videos) {
+  const out = [];
+  for (const video of Array.isArray(response?.videos) ? response.videos : []) {
     if (!isRecord(video)) continue;
-    if (typeof video.gcsUri === 'string' && video.gcsUri !== '') return video.gcsUri;
+    if (typeof video.gcsUri === 'string' && video.gcsUri !== '') out.push(video.gcsUri);
     if (typeof video.bytesBase64Encoded === 'string' && video.bytesBase64Encoded !== '') {
       const type = typeof video.mimeType === 'string' ? video.mimeType : 'video/mp4';
-      return `data:${type};base64,${video.bytesBase64Encoded}`;
+      out.push(`data:${type};base64,${video.bytesBase64Encoded}`);
     }
   }
-  const generated = Array.isArray(response?.generatedVideos) ? response.generatedVideos : [];
-  for (const video of generated) {
+  for (const video of Array.isArray(response?.generatedVideos) ? response.generatedVideos : []) {
     if (!isRecord(video) || !isRecord(video.video)) continue;
     const url = video.video.uri ?? video.video.gcsUri;
-    if (typeof url === 'string' && url !== '') return url;
+    if (typeof url === 'string' && url !== '') out.push(url);
   }
-  return undefined;
+  return out;
+}
+
+// videoURL is where a finished video's bytes are, from what api answered.
+function videoURL(api, data) {
+  return videoURLsOf(api, data)[0];
+}
+
+// filteredReasons are why ZenMux's Vertex AI API produced no video: it
+// says how many it filtered and why, with the video list empty.
+function filteredReasons(data) {
+  const response = isRecord(data.response) ? data.response : undefined;
+  if (!response) return [];
+  const reasons = Array.isArray(response.raiMediaFilteredReasons)
+    ? response.raiMediaFilteredReasons.filter((reason) => typeof reason === 'string')
+    : [];
+  const count = Number(response.raiMediaFilteredCount);
+  return Number.isFinite(count) && count > 0 ? reasons : [];
+}
+
+// vertexState is how a Vertex AI operation is going, in this plugin's
+// words: finished only once it holds a video to send, so a task whose
+// videos were all filtered reads as failed, as its download does.
+function vertexState(data) {
+  const error = isRecord(data.error) ? data.error : undefined;
+  if (error) {
+    return {
+      ...data,
+      status: 'failed',
+      error: { code: error.code ?? '', message: error.message ?? 'the video failed' },
+    };
+  }
+  if (data.done !== true) return { ...data, status: 'running' };
+  if (videoURLsOf(VERTEX_API, data).length > 0) return { ...data, status: 'succeeded' };
+  const reasons = filteredReasons(data);
+  return {
+    ...data,
+    status: 'failed',
+    error: {
+      code: 'content_filtered',
+      message: reasons.length > 0
+        ? `ZenMux made no video: ${reasons.join('; ')}`
+        : 'ZenMux made no video',
+    },
+  };
 }
 
 function base64ToBytes(value) {
@@ -345,6 +419,11 @@ export async function startVideo(fetchKey, catalog, request, signal) {
   if (!entry || !isVideoModel(entry)) {
     throw new Error(`${model} is not a video model ZenMux serves`);
   }
+  // one task is one video here, and only the first of several would be
+  // reachable: more than one is refused before ZenMux is asked, so none is
+  // made and billed for a request that can't deliver it
+  const count = Number(request.number_of_videos ?? request.n ?? 1);
+  if (!Number.isFinite(count) || count > 1) throw new ClientError(ONE_VIDEO_ONLY);
   const api = videoAPIs(entry)[0];
   const body = api === NATIVE_API ? nativeBody(model, request) : vertexBody(model, request);
   const response = await fetchKey(submitURL(model, api), {
@@ -363,8 +442,25 @@ export async function startVideo(fetchKey, catalog, request, signal) {
   return started(videoID(model, api, theirs), model, theirs, data, signal);
 }
 
+// servedModel is the model ZenMux says it is making the video with, when
+// it says: what magpie checks a gateway key's model list against, so the
+// id's own word for the model is never what is trusted. The native API
+// names it in "model"; the Vertex AI one only names the operation, whose
+// path carries the publisher and the model. undefined where ZenMux says
+// nothing, or names one the id didn't.
+function servedModel(parsed, data) {
+  let said = typeof data.model === 'string' ? data.model : '';
+  if (said === '' && typeof data.name === 'string') {
+    const [, publisher, name] =
+      /^publishers\/([^/]+)\/models\/([^/]+)\/operations\//u.exec(data.name) ?? [];
+    if (publisher && name) said = `${publisher}/${name}`;
+  }
+  return said !== '' && said === parsed.model ? said : undefined;
+}
+
 // askAfter asks ZenMux how the video a task id names is going, at the one
-// address that id is allowed to be asked at.
+// address that id is allowed to be asked at, and which model ZenMux says
+// it is making.
 async function askAfter(fetchKey, id, signal) {
   const parsed = parseVideoID(id);
   if (!parsed) throw new Error('this is not the id of a video this plugin is making');
@@ -377,21 +473,14 @@ async function askAfter(fetchKey, id, signal) {
   });
   const data = await readJSON(response);
   signal?.throwIfAborted();
-  if (parsed.api === VERTEX_API) {
-    const done = data.done === true;
-    const error = isRecord(data.error) ? data.error : undefined;
-    return {
-      parsed,
-      state: {
-        ...data,
-        status: error ? 'failed' : (done ? 'succeeded' : 'running'),
-        error: error
-          ? { code: error.code ?? '', message: error.message ?? 'the video failed' }
-          : undefined,
-      },
-    };
+  const model = servedModel(parsed, data);
+  if (model === undefined) {
+    throw new Error('ZenMux did not say this task is one this plugin started');
   }
-  return { parsed, state: data };
+  return {
+    parsed: { ...parsed, model },
+    state: parsed.api === VERTEX_API ? vertexState(data) : data,
+  };
 }
 
 // pollVideo says how a video is going.
@@ -404,13 +493,19 @@ export async function pollVideo(fetchKey, id, signal) {
 // keeps them; what ZenMux says when it has none is passed on.
 export async function videoContent(fetchKey, id, signal) {
   const { parsed, state } = await askAfter(fetchKey, id, signal);
-  if (parsed.api === VERTEX_API && state.done !== true) {
-    return { status: 409, body: JSON.stringify({ error: { message: 'the video is not ready' } }) };
-  }
-  if (parsed.api === NATIVE_API && statusOf(state.status) !== 'completed') {
+  // the same word for how the video is going as the poll gives, so a task
+  // that is not finished, or made no video, reads the same either way
+  if (statusOf(state.status) !== 'completed') {
+    const error = errorOf(state);
     return {
       status: 409,
-      body: JSON.stringify({ error: { message: `the video is not ready: it is ${state.status}` } }),
+      body: JSON.stringify({
+        error: {
+          message: error
+            ? `the video failed: ${error.message}`
+            : `the video is not ready: it is ${state.status}`,
+        },
+      }),
     };
   }
   const url = videoURL(parsed.api, state);
@@ -448,10 +543,22 @@ export async function videoContent(fetchKey, id, signal) {
   };
 }
 
+// UpstreamError is what ZenMux answered a video request with when it
+// wouldn't: its status and body, and the wait it asked for, which magpie
+// reads to hold off before asking after the video again.
+export class UpstreamError extends Error {
+  constructor(status, body, retryAfter) {
+    super(`ZenMux answered ${status}: ${body.slice(0, 500)}`);
+    this.status = status;
+    this.body = body;
+    this.retryAfter = retryAfter;
+  }
+}
+
 async function readJSON(response) {
   if (!response.ok) {
     const said = await response.text().catch(() => '');
-    throw new Error(`ZenMux answered ${response.status}: ${said.slice(0, 500)}`);
+    throw new UpstreamError(response.status, said, response.headers.get('retry-after'));
   }
   const data = await response.json();
   if (!isRecord(data)) throw new Error("ZenMux's answer isn't a video's");

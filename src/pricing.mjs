@@ -47,17 +47,6 @@ function flatPrice(value) {
   return Number.isFinite(price) && price > 0 ? price : undefined;
 }
 
-// imageOutputPrice is what a model charges for the pictures it draws, per
-// million tokens, where it charges by the token at one rate. undefined
-// where it charges by the picture or by the pixel, which a token price
-// has no place for, or at more than one rate.
-function imageOutputPrice(variable) {
-  const fee = feeRange(variable, IMAGE_OUTPUT_FEE);
-  if (!fee || new Set(fee.rates).size !== 1) return undefined;
-  if (fee.unit !== PER_MILLION_TOKENS && fee.unit !== 'millionTokens') return undefined;
-  return fee.rates[0];
-}
-
 // cacheWritePrice is what a cache write costs, where it costs the same
 // however long the cache is kept. undefined where it differs by that, or
 // is not given: magpie's plugin price has one rate for a cache write, and
@@ -71,53 +60,59 @@ function cacheWritePrice(pricings) {
   return short;
 }
 
-// hasCacheWritePrice is whether ZenMux lists any price for a cache write.
-function hasCacheWritePrice(pricings) {
-  return [
-    pricings?.input_cache_write,
-    pricings?.input_cache_write_5_min,
-    pricings?.input_cache_write_1_h,
-  ].some((rows) => Array.isArray(rows) && rows.length > 0);
-}
-
 // modelCost is a model's price as magpie takes it (plugin.Cost), or
 // undefined where ZenMux's price for it has no single rate. A model billed
 // for its prompt alone (a decision model) has an output price of 0, which
-// magpie reads as none; one billed for the pictures it draws, by the
-// token, has that as its output price. The frontend's flat prices are only
-// read where /models lists no price of that kind at all, never to stand in
-// for one that varies. A cache price that varies is left out, and with it
-// the whole price: magpie counts a cache write at no price when it has
-// none, which would understate what the model costs.
+// magpie reads as none. Every fee ZenMux lists is read: one that varies,
+// or that prices a kind of token magpie's price has no field for, leaves
+// the whole model unpriced rather than priced at one of its rates, which
+// magpie would then bill every call at.
 export function modelCost(pricings, flat, variable) {
+  if (!representable(pricings)) return undefined;
   const cost = { input: 0, output: 0, cache: {} };
   let priced = false;
+  // /models names the prompt price "prompt"; the frontend's flat prices
+  // name it the same way, which modelCost reads as the input price
   for (const [key, field] of [['prompt', 'input'], ['completion', 'output']]) {
     const rows = pricings?.[key];
-    const rate = rows !== undefined ? uniformPrice(rows) : flatPrice(flat?.[field]);
+    const rate = rows !== undefined ? uniformPrice(rows) : flatPrice(flat?.[key]);
     if (rate === undefined) continue;
     cost[field] = rate;
     priced = true;
   }
-  // a model that draws pictures for a token price is billed for them
-  // under a fee of its own, which /models doesn't list
-  if (pricings?.completion === undefined && cost.output === 0) {
-    const drawn = imageOutputPrice(variable);
-    if (drawn !== undefined) {
-      cost.output = drawn;
-      priced = true;
-    }
-  }
   if (!priced) return undefined;
-  // a cache write priced two ways has no one rate for magpie to count it
-  // at, and magpie counts one it has no price for at nothing, which would
-  // understate the model: such a model is left unpriced
-  if (hasCacheWritePrice(pricings) && cacheWritePrice(pricings) === undefined) return undefined;
   const read = uniformPrice(pricings?.input_cache_read) ?? flatPrice(flat?.cache_read);
   if (read !== undefined && read > 0) cost.cache.read = read;
   const write = cacheWritePrice(pricings) ?? flatPrice(flat?.cache_write);
   if (write !== undefined && write > 0) cost.cache.write = write;
   return cost;
+}
+
+// representable is whether every token price ZenMux lists for a model is
+// one magpie's price can hold: a single USD rate per million tokens, with
+// no condition on it. A fee listed another way (by the picture, by the
+// pixel, at more than one rate) is one it cannot hold, so the model is
+// left unpriced rather than billed at part of its price.
+function representable(pricings) {
+  const tokenFees = [
+    'prompt',
+    'completion',
+    'input_cache_read',
+    'input_cache_write',
+    'input_cache_write_5_min',
+    'input_cache_write_1_h',
+  ];
+  for (const fee of tokenFees) {
+    const rows = pricings?.[fee];
+    if (rows === undefined) continue;
+    if (uniformPrice(rows) === undefined) return false;
+  }
+  // a cache write listed at two lengths is two rates, which magpie's one
+  // cache write price cannot hold
+  const short = uniformPrice(pricings?.input_cache_write_5_min);
+  const long = uniformPrice(pricings?.input_cache_write_1_h);
+  if (short !== undefined && long !== undefined && short !== long) return false;
+  return true;
 }
 
 // feeRange is every rate a frontend fee item holds, with the one unit
@@ -143,25 +138,26 @@ function feeRange(variable, fee) {
   return rates.length > 0 ? { rates, unit } : undefined;
 }
 
-// videoRates are what a video costs: the rates /models lists for it,
-// which are what is charged now, else the frontend's own records with the
-// discount the endpoints it is served on are running, which are its
-// prices before that discount.
+// videoRates are what a video costs in each unit it is billed in: the
+// rates /models lists for it, which are what is charged now, else the
+// frontend's own records with the discount the endpoints it is served on
+// are running, which are its prices before that discount. Rates in
+// different units are kept apart, so a range never mixes them.
 function videoRates(pricings, variable, discounts) {
-  const rates = [];
-  let unit;
-  const take = (value, said) => {
+  const byUnit = new Map();
+  const take = (value, unit) => {
     const rate = Number(value);
-    if (!Number.isFinite(rate) || rate < 0) return;
+    if (!Number.isFinite(rate) || rate < 0 || typeof unit !== 'string' || unit === '') return;
+    const rates = byUnit.get(unit) ?? [];
     rates.push(rate);
-    if (said) unit = said;
+    byUnit.set(unit, rates);
   };
   for (const fee of VIDEO_FEES) {
     for (const row of pricings?.[fee] ?? []) {
       if (isRecord(row) && row.currency === USD) take(row.value, row.unit);
     }
   }
-  if (rates.length > 0) return { rates, unit };
+  if (byUnit.size > 0) return byUnit;
   const discount = discounts.length > 0 ? Math.min(...discounts) : 1;
   const factor = discount > 0 && discount <= 1 ? discount : 1;
   for (const fee of VIDEO_FEES) {
@@ -169,7 +165,7 @@ function videoRates(pricings, variable, discounts) {
     if (!said) continue;
     for (const rate of said.rates) take(rate * factor, said.unit);
   }
-  return { rates, unit };
+  return byUnit;
 }
 
 // trimPrice is a price as its fewest digits: four decimals under a dollar,
@@ -181,11 +177,13 @@ function trimPrice(value) {
 // videoTag is what a video model costs, in the few words magpie draws
 // beside its name (m.tag, 16 characters): "$0.063-0.094/s" for a model
 // billed by the second, "$2.57-10.53/M" for one billed by the million
-// video tokens. undefined where ZenMux gives no price, or gives it in a
-// unit that isn't one of these.
+// video tokens. undefined where ZenMux gives no price, gives it in a unit
+// that isn't one of these, or gives it in more than one unit, which a
+// single range can't say.
 export function videoTag(pricings, variable, discounts) {
-  const { rates, unit } = videoRates(pricings, variable, discounts);
-  if (rates.length === 0) return undefined;
+  const byUnit = videoRates(pricings, variable, discounts);
+  if (byUnit.size !== 1) return undefined;
+  const [[unit, rates]] = [...byUnit];
   // /models names the unit perMTokens and perSecond; the frontend's own
   // records name the same two millionTokens and seconds
   const per = unit === PER_MILLION_TOKENS || unit === 'millionTokens'
